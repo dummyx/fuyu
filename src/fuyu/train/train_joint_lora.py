@@ -464,10 +464,10 @@ def train_joint_lora(
                 sem_out,
                 target_emotion=batch["emotion"],
                 target_va=batch["valence_arousal"],
-                target_act=batch["act_idx"],
-                target_look_at=batch["look_at_deg"],
+                target_act_idx=batch["act_idx"],
+                target_look_at_deg=batch["look_at_deg"],
                 target_blink=batch["blink"],
-            )["sem_total"]
+            )["semantic_total"]
             loss = loss + mf_loss + 0.3 * sem_l
             mf_val = float(mf_loss.item())
 

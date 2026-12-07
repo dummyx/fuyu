@@ -405,8 +405,8 @@ def train_acting_v2(
             face_m1 = has_face[:, t_a + 1 : t_a + 1 + chunk_horizon]
 
             optimizer.zero_grad(set_to_none=True)
+            sem_out = sem_head(h_seq.float())
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                sem_out = sem_head(h_seq)
                 c0, htok0 = dit.encode_conditions(
                     h_t=h_seq[:, t_a, :],
                     audio_latent_t=aud_seq[:, t_a, :],
@@ -457,8 +457,8 @@ def train_acting_v2(
                     sem_out,
                     target_emotion=tgt_emo.float(),
                     target_va=tgt_va.float(),
-                    target_act=tgt_act,
-                    target_look_at=tgt_look.float(),
+                    target_act_idx=tgt_act,
+                    target_look_at_deg=tgt_look.float(),
                     target_blink=tgt_blink.float(),
                 )
                 has_cap = cap_emb.abs().sum(dim=-1) > 1e-4
@@ -471,7 +471,7 @@ def train_acting_v2(
                 loss = (
                     loss_mf0.float()
                     + w_rollout * loss_roll.float()
-                    + w_sem * sem_losses["sem_total"].float()
+                    + w_sem * sem_losses["semantic_total"].float()
                     + w_ctr * loss_ctr.float()
                 )
 
