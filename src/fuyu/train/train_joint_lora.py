@@ -273,6 +273,7 @@ def _load_stage1_v2(
         d_model=int(dcfg.get("d_model", 512)),
         num_layers=int(dcfg.get("num_layers", 6)),
         num_heads=int(dcfg.get("num_heads", 8)),
+        cond_mode=str(dcfg.get("cond_mode", "concat" if "sem_enc.0.weight" in ckpt.get("action_dit", {}) else "factored")),
     ).to(device)
     dit.load_state_dict(ckpt["action_dit"])
 
@@ -300,22 +301,28 @@ def train_joint_lora(
     stage2_dit_out: Path = Path("checkpoints/v2_stage2_action_dit.pt"),
     voice_check_out: Path = Path("outputs/v2_phase4_voice_check.json"),
     rank: int = 16,
-    steps: int = 1200,
+    steps: int = 1800,
     micro_batch: int = 2,
     grad_accum: int = 8,
     window_ticks: int = 32,
-    lr_lora: float = 5e-5,
-    lr_motion_proj: float = 1e-4,
-    lr_heads: float = 3e-5,
-    w_kl: float = 1.0,
-    w_h_drift: float = 0.25,
-    w_aud_head: float = 0.5,
+    lr_lora: float = 2e-5,
+    lr_motion_proj: float = 5e-5,
+    lr_heads: float = 2e-5,
+    w_kl: float = 2.5,
+    w_h_drift: float = 0.5,
+    w_aud_head: float = 1.5,
+    max_motion_proj_norm: float = 4.0,
     save_every: int = 300,
     device_str: str = "auto",
     seed: int = 42,
 ) -> Path:
     from haru import HaruModel
+    from haru.prompt import build_prompt, silence_latent
     from peft import get_peft_model
+
+    from fuyu.data.prepare_motionx import ACT_DIALOGUE_PROMPTS
+    from fuyu.modeling.haru_backbone import get_character_card_for_lang
+    from fuyu.vrm.spec import ACT_TAGS
 
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -324,6 +331,16 @@ def train_joint_lora(
         raise RuntimeError(f"Phase 4 LoRA requires CUDA bf16, got device={device}")
 
     vae, dit, sem_head, ctr_head, s1_ckpt = _load_stage1_v2(stage1_ckpt, device=device)
+    z_mean_raw = s1_ckpt.get("latent_mean")
+    z_std_raw = s1_ckpt.get("latent_std")
+    if z_mean_raw is None or z_std_raw is None:
+        z_mean = torch.zeros((vae.total_latent_dim,), device=device, dtype=torch.float32)
+        z_std = torch.ones((vae.total_latent_dim,), device=device, dtype=torch.float32)
+    else:
+        z_mean = z_mean_raw.to(device=device, dtype=torch.float32).reshape(-1)
+        z_std = z_std_raw.to(device=device, dtype=torch.float32).reshape(-1).clamp(min=0.15)
+    zm_v = z_mean.view(1, 1, -1)
+    zs_v = z_std.view(1, 1, -1)
     sem_criterion = SemanticActingLoss(focal_gamma=1.5).to(device)
 
     print(f"[Phase 4] Loading {haru_repo} in bf16 on {device}...", flush=True)
@@ -338,9 +355,38 @@ def train_joint_lora(
     haru.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     haru.lm.print_trainable_parameters()
 
-    motion_proj = MotionStreamProjector(latent_dim=vae.total_latent_dim, hidden_size=2560).to(
-        device=device, dtype=torch.bfloat16
-    )
+    motion_proj = MotionStreamProjector(
+        latent_dim=vae.total_latent_dim,
+        hidden_size=2560,
+        max_output_norm=max_motion_proj_norm,
+    ).to(device=device, dtype=torch.bfloat16)
+
+    sil_raw = silence_latent(haru.codec).to(device)
+    sil_scaled = haru.scale_latents(sil_raw.unsqueeze(0))[0].detach()  # (64,)
+    card_prompt_cache: dict[str, torch.Tensor] = {}
+
+    def _get_card_prompt_emb(lang: str) -> torch.Tensor:
+        lk = lang.lower()
+        if lk not in card_prompt_cache:
+            card = get_character_card_for_lang(lk)
+            pr = build_prompt(
+                haru.config,
+                haru.codec,
+                haru.tokenizer,
+                system_prompt=card,
+                reference=None,
+                speak_first=True,
+            )
+            with torch.no_grad():
+                pe = haru.embed(
+                    pr.tokens[None],
+                    pr.model_latents[None],
+                    pr.user_latents[None],
+                    pr.model_mask[None],
+                    pr.user_mask[None],
+                )
+            card_prompt_cache[lk] = pe.detach()
+        return card_prompt_cache[lk]
 
     # Leak-free splits
     beat_tr, beat_va = split_source_files(beat2_dir, "beat2", val_ratio=0.15, seed=seed)
@@ -414,7 +460,8 @@ def train_joint_lora(
         has_fac = batch["has_face_mask"]
 
         with torch.no_grad():
-            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
+            z_mu_raw, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
+            z_mu = (z_mu_raw - zm_v) / zs_v
 
         # Strictly causal shift: position t receives (tok[t-1], aud[t-1], uaud[t-1], z[t-1])
         b_sz, t_len, _ = aud.shape
@@ -432,7 +479,9 @@ def train_joint_lora(
             with haru.lm.disable_adapter():
                 h_ref = _run_lm(base_emb)
 
-        emb_in = base_emb + motion_proj(z_prev) if enable_motion else base_emb
+        m_out = motion_proj(z_prev) if enable_motion else None
+        mp_emb_n = float(torch.linalg.norm(m_out.detach().float(), dim=-1).mean().item()) if m_out is not None else 0.0
+        emb_in = base_emb + m_out if m_out is not None else base_emb
         h_lora = _run_lm(emb_in)
 
         kl_loss, pad_agree = _compute_topk_pad_kl(h_lora, h_ref, out_emb, special_ids, topk=256)
@@ -477,105 +526,138 @@ def train_joint_lora(
             "aud_mse": float(aud_mse.item()),
             "pad_agree": pad_agree,
             "mf": mf_val,
+            "mp_emb_norm": mp_emb_n,
         }
 
     def _motionx_text_microstep(batch: dict) -> dict[str, torch.Tensor | float]:
         mot = batch["motion_30hz"]
         fac = batch["face_30hz"]
         has_fac = batch["has_face_mask"]
-        captions: list[str] = batch["caption_text"]
+        act_ids = batch["act_idx"]
 
         with torch.no_grad():
-            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
+            z_mu_raw, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
+            z_mu = (z_mu_raw - zm_v) / zs_v
 
         b_sz = mot.shape[0]
-        # Build per-item prompt tokens + T silent acting ticks (all padded to same prompt len)
+        # Build official Haru duplex prompt + first-person multilingual utterance with silence audio latents
+        lang_choice = rng.choice(("en", "en", "en", "ja"))
+        card_emb = _get_card_prompt_emb(lang_choice).expand(b_sz, -1, -1)  # (B, L_card, 2560)
         prompt_ids_list = []
-        for cap in captions:
-            clean = (cap or "").strip() or "standing naturally"
-            p_str = f"<|im_start|>user\n{clean[:220]}<|im_end|>\n"
-            ids = haru.tokenizer.encode(p_str, add_special_tokens=False).ids[:64]
+        for i in range(b_sz):
+            aid = int(act_ids[i, 0].item()) if act_ids.ndim >= 2 else int(act_ids[i].item())
+            tag = ACT_TAGS[aid] if 0 <= aid < len(ACT_TAGS) else "beat_subtle"
+            candidates = ACT_DIALOGUE_PROMPTS.get(tag, ACT_DIALOGUE_PROMPTS["beat_subtle"])
+            lang_cands = [txt for lg, txt in candidates if lg == lang_choice] or [txt for _, txt in candidates]
+            utterance = rng.choice(lang_cands)
+            ids = haru.tokenizer.encode(utterance, add_special_tokens=False).ids[:48]
             if not ids:
                 ids = [pad_id]
             prompt_ids_list.append(ids)
-        max_p = max(len(x) for x in prompt_ids_list)
-        # Left-pad prompts with pad_id so the acting tick stream aligns across the micro-batch
-        p_mat = torch.full((b_sz, max_p), pad_id, device=device, dtype=torch.long)
+        max_u = max(len(x) for x in prompt_ids_list)
+        u_mat = torch.full((b_sz, max_u), pad_id, device=device, dtype=torch.long)
         for i, ids in enumerate(prompt_ids_list):
-            p_mat[i, max_p - len(ids) :] = torch.tensor(ids, device=device, dtype=torch.long)
+            u_mat[i, max_u - len(ids) :] = torch.tensor(ids, device=device, dtype=torch.long)
 
         t_act = min(eff_win, k_hist + horizon + 2)
         act_toks = torch.full((b_sz, t_act), pad_id, device=device, dtype=torch.long)
-        full_toks = torch.cat((p_mat, act_toks), dim=1)  # (B, max_p + t_act)
+        stream_toks = torch.cat((u_mat, act_toks), dim=1)  # (B, max_u + t_act)
+        sil_stream = sil_scaled.view(1, 1, 64).expand(b_sz, max_u + t_act, 64).to(torch.bfloat16)
 
         z_prev = torch.cat(
             (torch.zeros(b_sz, 1, vae.total_latent_dim, device=device), z_mu[:, : t_act - 1]), dim=1
         ).to(torch.bfloat16)
 
         with torch.no_grad():
-            tok_emb = haru.lm.get_input_embeddings()(full_toks)
+            stream_base = (
+                haru.lm.get_input_embeddings()(stream_toks)
+                + haru.model_audio_proj(sil_stream)
+                + haru.user_audio_proj(sil_stream)
+            )
+            full_base = torch.cat((card_emb, stream_base), dim=1)
             with haru.lm.disable_adapter():
-                h_ref_full = _run_lm(tok_emb)
+                h_ref_full = _run_lm(full_base)
 
         m_emb = motion_proj(z_prev)
-        pad_zero_m = torch.zeros(b_sz, max_p, 2560, device=device, dtype=torch.bfloat16)
-        emb_in = tok_emb + torch.cat((pad_zero_m, m_emb), dim=1)
+        prefix_len = card_emb.shape[1] + max_u
+        pad_zero_m = torch.zeros(b_sz, prefix_len, 2560, device=device, dtype=torch.bfloat16)
+        emb_in = full_base + torch.cat((pad_zero_m, m_emb), dim=1)
         h_lora_full = _run_lm(emb_in)
 
-        h_act = h_lora_full[:, max_p:, :].float()  # (B, t_act, 2560)
-        h_ref_p = h_ref_full[:, max_p - 1 : max_p, :]
-        h_lora_p = h_lora_full[:, max_p - 1 : max_p, :]
-        kl_p, _ = _compute_topk_pad_kl(h_lora_p, h_ref_p, out_emb, special_ids, topk=128)
+        # CRITICAL: enforce frozen-teacher KL + h_drift + audio_head MSE WITH motion_proj ON across ALL motion frames!
+        h_ref_act = h_ref_full[:, prefix_len:, :]
+        h_lora_act = h_lora_full[:, prefix_len:, :]
+        kl_act, pad_agree = _compute_topk_pad_kl(h_lora_act, h_ref_act, out_emb, special_ids, topk=256)
+        h_drift = F.mse_loss(h_lora_act.float(), h_ref_act.float().detach())
+        aud_mse = _audio_head_drift(h_lora_act, h_ref_act)
 
+        h_act = h_lora_act.float()  # (B, t_act, 2560)
         sem_out = sem_head(h_act)
         t_a = k_hist
         z_hist = z_mu[:, :k_hist, :]
         tgt_chunk = z_mu[:, t_a : t_a + horizon, :]
-        has_a = torch.zeros((b_sz,), device=device, dtype=torch.bool)
+        use_sil_aud = rng.random() < 0.60
+        has_a = torch.full((b_sz,), use_sil_aud, device=device, dtype=torch.bool)
+        sil_c = sil_scaled.view(1, 64).expand(b_sz, 64).float() if use_sil_aud else None
         c_dit, htok = dit.encode_conditions(
             h_t=h_act[:, t_a, :],
-            audio_latent_t=None,
-            user_audio_latent_t=None,
+            audio_latent_t=sil_c,
+            user_audio_latent_t=sil_c,
             emotion_weights=sem_out.emotion_weights[:, t_a, :],
             valence_arousal=sem_out.valence_arousal[:, t_a, :],
             act_embed=sem_out.act_embed[:, t_a, :],
             z_history=z_hist,
             has_audio_mask=has_a,
         )
-        mf_loss, z0_hat, t_flow = dit.compute_chunk_meanflow_loss(
+        mf_loss, _, _ = dit.compute_chunk_meanflow_loss(
             tgt_chunk, c_dit, htok, z_hist_last=z_hist[:, -1, :], has_face_mask=has_fac[:, t_a : t_a + horizon]
         )
-        loss = mf_loss + 0.5 * kl_p
-        if ctr_head is not None and b_sz >= 2:
-            low_n = t_flow < 0.7
-            if int(low_n.sum().item()) >= 2:
-                loss = loss + 0.10 * ctr_head(z0_hat.float(), batch["caption_emb"].float(), valid_mask=low_n)
-
-        return {"loss": loss, "kl": float(kl_p.item()), "mf": float(mf_loss.item())}
+        loss = mf_loss + w_kl * kl_act + w_h_drift * h_drift + w_aud_head * aud_mse
+        return {
+            "loss": loss,
+            "kl": float(kl_act.item()),
+            "aud_mse": float(aud_mse.item()),
+            "pad_agree": pad_agree,
+            "mf": float(mf_loss.item()),
+            "mp_emb_norm": float(torch.linalg.norm(m_emb.detach().float(), dim=-1).mean().item()),
+        }
 
     @torch.no_grad()
-    def _voice_preservation_eval() -> dict[str, float]:
+    def _voice_preservation_eval() -> dict[str, float | bool]:
         haru.lm.eval()
         motion_proj.eval()
-        kls, agrees, aud_mses = [], [], []
         eval_files = beat_va[: min(24, len(beat_va))]
-        for i in range(0, len(eval_files), micro_batch):
-            chunk_f = eval_files[i : i + micro_batch]
-            if not chunk_f:
-                continue
-            samps = [_load_window_for_lora(p, eff_win, pad_id, rng, deterministic=True) for p in chunk_f]
-            b = _collate_lora_samples(samps, device)
-            res = _audio_duplex_microstep(b, enable_motion=False)
-            kls.append(float(res["kl"]))
-            agrees.append(float(res["pad_agree"]))
-            aud_mses.append(float(res["aud_mse"]))
+        stats: dict[str, float | bool] = {}
+        for tag, en_m in (("motion_off", False), ("motion_on", True)):
+            kls, agrees, aud_mses, mp_ns = [], [], [], []
+            for i in range(0, len(eval_files), micro_batch):
+                chunk_f = eval_files[i : i + micro_batch]
+                if not chunk_f:
+                    continue
+                samps = [_load_window_for_lora(p, eff_win, pad_id, rng, deterministic=True) for p in chunk_f]
+                b = _collate_lora_samples(samps, device)
+                res = _audio_duplex_microstep(b, enable_motion=en_m)
+                kls.append(float(res["kl"]))
+                agrees.append(float(res["pad_agree"]))
+                aud_mses.append(float(res["aud_mse"]))
+                mp_ns.append(float(res["mp_emb_norm"]))
+            stats[f"{tag}_val_kl_top256_pad"] = round(float(np.mean(kls)) if kls else 0.0, 5)
+            stats[f"{tag}_val_pad_eop_agreement"] = round(float(np.mean(agrees)) if agrees else 0.0, 4)
+            stats[f"{tag}_val_audio_head_mse"] = round(float(np.mean(aud_mses)) if aud_mses else 0.0, 6)
+            if en_m:
+                stats["motion_on_mp_emb_norm"] = round(float(np.mean(mp_ns)) if mp_ns else 0.0, 4)
+        # Keep legacy top-level keys pointing to the stricter motion_on check + explicit gate flag
+        stats["val_kl_top256_pad"] = stats["motion_on_val_kl_top256_pad"]
+        stats["val_pad_eop_agreement"] = stats["motion_on_val_pad_eop_agreement"]
+        stats["val_audio_head_mse"] = stats["motion_on_val_audio_head_mse"]
+        stats["motion_proj_gate_tanh"] = round(float(torch.tanh(motion_proj.gate.detach().float()).item()), 5)
+        stats["passed_voice_gate"] = bool(
+            float(stats["motion_on_val_kl_top256_pad"]) < 0.04
+            and float(stats["motion_on_val_pad_eop_agreement"]) >= 0.985
+        )
         haru.lm.train()
         motion_proj.train()
-        return {
-            "val_kl_top256_pad": round(float(np.mean(kls)) if kls else 0.0, 5),
-            "val_pad_eop_agreement": round(float(np.mean(agrees)) if agrees else 0.0, 4),
-            "val_audio_head_mse": round(float(np.mean(aud_mses)) if aud_mses else 0.0, 6),
-        }
+        return stats
 
     def _save_all(step_idx: int) -> None:
         adapter_out_dir.mkdir(parents=True, exist_ok=True)
@@ -587,6 +669,7 @@ def train_joint_lora(
                 "motion_proj": {k: v.detach().cpu() for k, v in motion_proj.state_dict().items()},
                 "latent_dim": vae.total_latent_dim,
                 "hidden_size": 2560,
+                "max_output_norm": max_motion_proj_norm,
                 "step": step_idx,
             },
             motion_proj_out,
@@ -596,6 +679,8 @@ def train_joint_lora(
                 "checkpoint_version": "fuyu.v2",
                 "factored_vae": {k: v.detach().cpu() for k, v in vae.state_dict().items()},
                 "vae_config": s1_ckpt.get("vae_config") or vae.config_dict(),
+                "latent_mean": z_mean.detach().cpu(),
+                "latent_std": z_std.detach().cpu(),
                 "action_dit": {k: v.detach().cpu() for k, v in dit.state_dict().items()},
                 "dit_config": dit.config_dict(),
                 "semantic_head": {k: v.detach().cpu() for k, v in sem_head.state_dict().items()},
@@ -623,12 +708,12 @@ def train_joint_lora(
         ctr_head.train()
 
     t_start = time.perf_counter()
-    log_loss, log_kl, log_mf, log_mx_mf, log_aud = [], [], [], [], []
+    log_loss, log_kl, log_mf, log_mx_mf, log_aud, log_mp_n = [], [], [], [], [], []
 
     for step_idx in range(1, steps + 1):
         optimizer.zero_grad(set_to_none=True)
         for micro in range(grad_accum):
-            # 50% audio-duplex (0,1,2,3), 25% Motion-X++ text-to-motion (4,5), 25% audio-only replay (6,7)
+            # 50% audio-duplex (0,1), 25% Motion-X++ dialogue-to-motion (2), 25% audio-only replay (3)
             slot = micro % 4
             if slot in (0, 1):
                 picks = [rng.choice(audio_pool) for _ in range(micro_batch)]
@@ -639,6 +724,7 @@ def train_joint_lora(
                 log_kl.append(float(out["kl"]))
                 log_mf.append(float(out["mf"]))
                 log_aud.append(float(out["aud_mse"]))
+                log_mp_n.append(float(out["mp_emb_norm"]))
             elif slot == 2:
                 picks = [rng.choice(mx_tr) for _ in range(micro_batch)]
                 batch = _collate_lora_samples(
@@ -646,6 +732,9 @@ def train_joint_lora(
                 )
                 out = _motionx_text_microstep(batch)
                 log_mx_mf.append(float(out["mf"]))
+                log_kl.append(float(out["kl"]))
+                log_aud.append(float(out["aud_mse"]))
+                log_mp_n.append(float(out["mp_emb_norm"]))
             else:
                 picks = [rng.choice(beat_tr) for _ in range(micro_batch)]
                 batch = _collate_lora_samples(
@@ -666,12 +755,13 @@ def train_joint_lora(
         if step_idx in (1, 5, 20) or step_idx % 50 == 0 or step_idx == steps:
             elapsed = time.perf_counter() - t_start
             vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
-            mp_norm = float(motion_proj.fc2.weight.detach().float().norm().item())
+            gate_t = float(torch.tanh(motion_proj.gate.detach().float()).item())
+            mp_n = float(np.mean(log_mp_n)) if log_mp_n else 0.0
             print(
                 f"[Phase 4 step {step_idx:04d}/{steps:04d}] {elapsed:.0f}s | lr={optimizer.param_groups[0]['lr']:.2e} "
                 f"| loss={np.mean(log_loss):.4f} mf={np.mean(log_mf) if log_mf else 0:.4f} "
                 f"mx_mf={np.mean(log_mx_mf) if log_mx_mf else 0:.4f} kl={np.mean(log_kl) if log_kl else 0:.4f} "
-                f"aud_mse={np.mean(log_aud) if log_aud else 0:.5f} | mp_fc2_norm={mp_norm:.4f} | peak_vram={vram_gb:.1f}GB",
+                f"aud_mse={np.mean(log_aud) if log_aud else 0:.5f} | mp_emb_norm={mp_n:.3f} gate={gate_t:.4f} | peak_vram={vram_gb:.1f}GB",
                 flush=True,
             )
             log_loss.clear()
@@ -679,6 +769,7 @@ def train_joint_lora(
             log_mf.clear()
             log_mx_mf.clear()
             log_aud.clear()
+            log_mp_n.clear()
 
         if step_idx % save_every == 0 or step_idx == steps:
             vc = _voice_preservation_eval()

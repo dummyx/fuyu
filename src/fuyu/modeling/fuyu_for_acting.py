@@ -81,9 +81,17 @@ class FuyuConfig:
     dit_heads: int = 8
     dit_chunk_horizon: int = 12
     dit_history_ticks: int = 6
-    dit_cfg_sem: float = 1.75
-    dit_cfg_aud: float = 1.25
-    dit_noise_scale: float = 0.65
+    dit_cfg_sem: float = 1.65
+    dit_cfg_aud: float = 1.0
+    dit_noise_scale: float = 0.55
+    dit_chunk_exec_ticks: int = 4  # semi-open-loop coherent ticks per chunk (0.53 s)
+    dit_chunk_xfade_ticks: int = 2  # 2-tick cosine overlap crossfade on chunk seam
+    dit_ensemble_decay: float = 0.0  # <=0 uses chunk_xfade; >0 enables ACT temporal ensembling
+    v2_hips_ema_alpha: float = 0.18  # 2-pole causal 30 Hz EMA for smooth standing hips
+    v2_hips_max_xz_m: float = 0.08  # smooth tanh radius clamp for live standing hips XZ (m)
+    v2_hips_max_y_m: float = 0.05  # smooth tanh range clamp for live standing hips delta Y (m)
+    v2_max_root_yaw_deg: float = 16.0  # continuous soft yaw bound keeping avatar facing camera
+    v2_max_root_tilt_deg: float = 10.0  # continuous soft pitch/roll bound preventing root lean drift
     motion_proj_path: str | None = None
     # Optional live pretrained SER + Text emotion fusion weight (0.0 = pure SemanticActingHead)
     live_semantic_teacher_alpha: float = 0.0
@@ -109,6 +117,14 @@ class FuyuStreamState:
     recent_text: str = ""
     model_audio_ring: deque[np.ndarray] = field(default_factory=lambda: deque(maxlen=10))
     user_audio_ring: deque[np.ndarray] = field(default_factory=lambda: deque(maxlen=10))
+    chunk_ensemble_buf: dict[int, list[torch.Tensor]] = field(default_factory=dict)
+    active_chunk: torch.Tensor | None = None
+    active_chunk_cursor: int = 0
+    prev_chunk_tail: torch.Tensor | None = None
+    xfade_cursor: int = 0
+    prev_act_tag: str = "listen_idle"
+    prev_hips_pos_1: np.ndarray | None = None
+    prev_hips_pos_2: np.ndarray | None = None
 
 
 def _axis_angle_to_quat(axis: tuple[float, float, float], angle_rad: float) -> tuple[float, float, float, float]:
@@ -214,6 +230,8 @@ class FuyuForDuplexActing(nn.Module):
         )
         self.factored_vae: FactoredCausalVRMVAE | None = None
         self.action_dit: ActionChunkMeanFlowDiT | None = None
+        self.register_buffer("_v2_z_mean", torch.empty(0), persistent=False)
+        self.register_buffer("_v2_z_std", torch.empty(0), persistent=False)
         if config.architecture == "v2":
             self.factored_vae = FactoredCausalVRMVAE(
                 profile_name=config.vrm_profile,
@@ -272,6 +290,9 @@ class FuyuForDuplexActing(nn.Module):
             if "factored_vae" in ckpt:
                 self.factored_vae.load_state_dict(ckpt["factored_vae"])
 
+            dit_sd = ckpt.get("action_dit") or {}
+            inferred_cm = "concat" if "sem_enc.0.weight" in dit_sd else "factored"
+            cond_mode = str(dcfg.get("cond_mode", inferred_cm))
             self.action_dit = ActionChunkMeanFlowDiT(
                 hidden_size=int(dcfg.get("hidden_size", self.config.hidden_size)),
                 audio_latent_dim=int(dcfg.get("audio_latent_dim", self.config.audio_latent_dim)),
@@ -283,11 +304,20 @@ class FuyuForDuplexActing(nn.Module):
                 d_model=self.config.dit_d_model,
                 num_layers=self.config.dit_layers,
                 num_heads=self.config.dit_heads,
+                cond_mode=cond_mode,
             ).to(dev)
-            if "action_dit" in ckpt:
-                self.action_dit.load_state_dict(ckpt["action_dit"])
+            if dit_sd:
+                self.action_dit.load_state_dict(dit_sd)
             if "semantic_head" in ckpt:
                 self.semantic_head.load_state_dict(ckpt["semantic_head"])
+            zm = ckpt.get("latent_mean")
+            zs = ckpt.get("latent_std")
+            if zm is not None and zs is not None:
+                self._v2_z_mean = zm.to(device=dev, dtype=torch.float32).reshape(1, -1)
+                self._v2_z_std = zs.to(device=dev, dtype=torch.float32).reshape(1, -1).clamp(min=0.15)
+            else:
+                self._v2_z_mean = torch.empty(0, device=dev)
+                self._v2_z_std = torch.empty(0, device=dev)
             self.config.procedural_prior_alpha = 0.0
             return
 
@@ -529,8 +559,30 @@ class FuyuForDuplexActing(nn.Module):
         # Smooth emotional inertia (EMA) so facial expressions transition naturally across ticks
         emo_smooth = 0.65 * state.prev_emotion.to(emo_target.device) + 0.35 * emo_target
 
+        # Blend SemanticActingHead & live async teacher BEFORE ActionDiT so live multilingual cues guide motion
+        act_probs = torch.softmax(sem_out.act_logits[0], dim=-1)
+        eff_act_embed = sem_out.act_embed
+        if teacher_sig is not None and teacher_ready and self.config.live_semantic_teacher_alpha > 0.0:
+            n_acts = len(ACT_TAGS)
+            t_probs = torch.full(
+                (n_acts,),
+                (1.0 - teacher_sig.act_confidence) / max(n_acts, 1),
+                device=act_probs.device,
+                dtype=act_probs.dtype,
+            )
+            if teacher_sig.act_tag in ACT_TAGS:
+                t_idx = ACT_TAGS.index(teacher_sig.act_tag)
+                t_probs[t_idx] = t_probs[t_idx] + teacher_sig.act_confidence
+            alpha_t = self.config.live_semantic_teacher_alpha
+            act_probs = (1.0 - alpha_t) * act_probs + alpha_t * t_probs
+            eff_act_embed = torch.matmul(act_probs.unsqueeze(0), self.semantic_head.act_embedding_table)
+
+        act_idx = int(torch.argmax(act_probs).item())
+        act_conf = float(act_probs[act_idx].item())
+        act_tag = ACT_TAGS[act_idx]
+
         # Layer 2: Multi-step CFG Motion MeanFlow (v1) OR Receding-Horizon Action-Chunk DiT (v2)
-        pred_act_id = int(torch.argmax(sem_out.act_logits[0]).item())
+        pred_act_id = act_idx
         is_interrupted = (
             duplex_state == DuplexState.INTERRUPTED
             or pred_act_id == ACT_TAG_TO_IDX["interrupt_yield"]
@@ -550,6 +602,12 @@ class FuyuForDuplexActing(nn.Module):
             and self.factored_vae is not None
         )
 
+        ens_buf: dict[int, list[torch.Tensor]] = state.chunk_ensemble_buf if is_v2 else {}
+        active_chunk = state.active_chunk if is_v2 else None
+        active_cursor = state.active_chunk_cursor if is_v2 else 0
+        prev_tail = state.prev_chunk_tail if is_v2 else None
+        xfade_cursor = state.xfade_cursor if is_v2 else 0
+
         if is_v2:
             assert self.action_dit is not None and self.factored_vae is not None
             lat_dim = self.action_dit.latent_dim
@@ -565,24 +623,113 @@ class FuyuForDuplexActing(nn.Module):
                 if is_interrupted:
                     eff_noise = eff_noise * self.config.interrupt_noise_scale_mult
                 elif idle_blend > 0.0:
-                    eff_noise = eff_noise * (1.0 - idle_blend * (1.0 - self.config.idle_noise_scale_mult))
-            chunk_z = self.action_dit.sample_chunk(
-                h_t=haru_out.hidden_state,
-                audio_latent_t=haru_out.model_audio_latent,
-                user_audio_latent_t=haru_out.user_audio_latent,
-                emotion_weights=emo_smooth,
-                valence_arousal=va_vec,
-                act_embed=sem_out.act_embed,
-                z_history=hist_t,
-                steps=self.config.meanflow_steps,
-                cfg_sem=self.config.dit_cfg_sem,
-                cfg_aud=self.config.dit_cfg_aud,
-                noise_scale=eff_noise,
-                has_audio=not is_quiet_idle,
-            )
-            z_motion_t = chunk_z[:, 0, :]
+                    # Ramp noise smoothly down to 0.0 during deep quiet idle (deterministic calm standing)
+                    idle_factor = max(0.0, 1.0 - idle_blend / 0.70)
+                    eff_noise = eff_noise * idle_factor
+            eff_cfg_aud = self.config.dit_cfg_aud * (1.0 - 0.5 * idle_blend)
+
+            if self.config.dit_ensemble_decay > 0.0:
+                chunk_z = self.action_dit.sample_chunk(
+                    h_t=haru_out.hidden_state,
+                    audio_latent_t=haru_out.model_audio_latent,
+                    user_audio_latent_t=haru_out.user_audio_latent,
+                    emotion_weights=emo_smooth,
+                    valence_arousal=va_vec,
+                    act_embed=eff_act_embed,
+                    z_history=hist_t,
+                    steps=self.config.meanflow_steps,
+                    cfg_sem=self.config.dit_cfg_sem,
+                    cfg_aud=eff_cfg_aud,
+                    noise_scale=eff_noise,
+                    has_audio=True,
+                )
+                if is_interrupted:
+                    ens_buf.clear()
+                for stale_k in [k for k in ens_buf if k < state.seq]:
+                    del ens_buf[stale_k]
+                for h_i in range(chunk_z.shape[1]):
+                    ens_buf.setdefault(state.seq + h_i, []).append(chunk_z[:, h_i, :].detach())
+                preds = ens_buf.pop(state.seq, [])
+                valid_preds = [
+                    p.to(device=dev, dtype=torch.float32)
+                    for p in preds
+                    if p.shape == chunk_z[:, 0, :].shape
+                ]
+                if valid_preds:
+                    decay = float(self.config.dit_ensemble_decay)
+                    n_p = len(valid_preds)
+                    ws = [math.exp(-decay * (n_p - 1 - j)) for j in range(n_p)]
+                    w_sum = sum(ws) or 1.0
+                    z_mix = torch.zeros_like(valid_preds[0])
+                    for w, p in zip(ws, valid_preds, strict=True):
+                        z_mix = z_mix + (w / w_sum) * p
+                    z_motion_t = z_mix.to(chunk_z.dtype)
+                else:
+                    z_motion_t = chunk_z[:, 0, :]
+            else:
+                # Semi-open-loop receding-horizon chunk execution (K ticks + cosine seam crossfade)
+                # Re-plans immediately on barge-in, turn-change, or distinct expressive act shift (133 ms)
+                exec_k = max(1, min(int(self.config.dit_chunk_exec_ticks), self.action_dit.chunk_horizon))
+                xfade_k = max(0, min(int(self.config.dit_chunk_xfade_ticks), self.action_dit.chunk_horizon - exec_k))
+                act_shifted = (
+                    act_tag != state.prev_act_tag
+                    and act_tag not in ("beat_subtle", "listen_idle")
+                )
+                turn_shifted = state.was_model_speaking != haru_out.is_model_speaking
+                need_replan = (
+                    active_chunk is None
+                    or active_cursor >= exec_k
+                    or active_cursor >= active_chunk.shape[1]
+                    or is_interrupted
+                    or act_shifted
+                    or turn_shifted
+                )
+                if need_replan:
+                    if (
+                        not is_interrupted
+                        and active_chunk is not None
+                        and xfade_k > 0
+                        and active_cursor < active_chunk.shape[1]
+                    ):
+                        prev_tail = active_chunk[:, active_cursor : active_cursor + xfade_k, :].detach().to(dev)
+                        xfade_cursor = 0
+                    else:
+                        prev_tail = None
+                        xfade_cursor = 0
+                    active_chunk = self.action_dit.sample_chunk(
+                        h_t=haru_out.hidden_state,
+                        audio_latent_t=haru_out.model_audio_latent,
+                        user_audio_latent_t=haru_out.user_audio_latent,
+                        emotion_weights=emo_smooth,
+                        valence_arousal=va_vec,
+                        act_embed=eff_act_embed,
+                        z_history=hist_t,
+                        steps=self.config.meanflow_steps,
+                        cfg_sem=self.config.dit_cfg_sem,
+                        cfg_aud=eff_cfg_aud,
+                        noise_scale=eff_noise,
+                        has_audio=True,
+                    ).detach()
+                    active_cursor = 0
+
+                assert active_chunk is not None
+                z_motion_t = active_chunk[:, active_cursor, :].to(dev)
+                active_cursor += 1
+                if prev_tail is not None and xfade_cursor < prev_tail.shape[1]:
+                    tail_n = prev_tail.shape[1]
+                    w = 0.5 * (1.0 - math.cos(math.pi * (xfade_cursor + 1) / (tail_n + 1)))
+                    z_motion_t = (1.0 - w) * prev_tail[:, xfade_cursor, :].to(dev) + w * z_motion_t
+                    xfade_cursor += 1
+                    if xfade_cursor >= tail_n:
+                        prev_tail = None
+
+            # Un-normalize before FactoredCausalVRMVAE decode if checkpoint stores latent stats
+            if self._v2_z_mean.numel() == lat_dim and self._v2_z_std.numel() == lat_dim:
+                z_dec = z_motion_t.float() * self._v2_z_std.to(dev) + self._v2_z_mean.to(dev)
+            else:
+                z_dec = z_motion_t
             motion_subframes, face_subframes, next_vae_hist = self.factored_vae.decode_step(
-                z_motion_t, state.vae_history
+                z_dec, state.vae_history
             )
             next_motion_hist = torch.cat((hist_t[:, 1:, :], z_motion_t.unsqueeze(1)), dim=1).detach()
         else:
@@ -647,12 +794,30 @@ class FuyuForDuplexActing(nn.Module):
         hips_np = hips_pos.cpu().numpy() if hips_pos is not None else None
         fc_np = (torch.sigmoid(foot_contact) > 0.5).cpu().numpy() if foot_contact is not None else None
 
-        # Prevent autoregressive Brownian drift of hips XZ and root yaw during prolonged silent idle
-        if idle_blend > 1e-4 and self.config.idle_recenter_strength > 0.0:
-            damp = idle_blend * self.config.idle_recenter_strength
-            if hips_np is not None:
-                hips_np[:, 0] *= 1.0 - damp
-                hips_np[:, 2] *= 1.0 - damp
+        hips_p1 = state.prev_hips_pos_1 if is_v2 else None
+        hips_p2 = state.prev_hips_pos_2 if is_v2 else None
+        if is_v2 and hips_np is not None:
+            hips_np = hips_np.copy()
+            mxz = float(self.config.v2_hips_max_xz_m)
+            my = float(self.config.v2_hips_max_y_m)
+            ema_a = float(self.config.v2_hips_ema_alpha)
+            for k in range(hips_np.shape[0]):
+                if mxz > 0.0:
+                    hips_np[k, 0] = mxz * math.tanh(float(hips_np[k, 0]) / mxz)
+                    hips_np[k, 2] = mxz * math.tanh(float(hips_np[k, 2]) / mxz)
+                if my > 0.0:
+                    hips_np[k, 1] = my * math.tanh(float(hips_np[k, 1]) / my)
+                if 0.0 < ema_a < 1.0:
+                    raw = hips_np[k].astype(np.float32)
+                    hips_p1 = raw.copy() if hips_p1 is None else (1.0 - ema_a) * hips_p1 + ema_a * raw
+                    hips_p2 = hips_p1.copy() if hips_p2 is None else (1.0 - ema_a) * hips_p2 + ema_a * hips_p1
+                    hips_np[k] = hips_p2
+
+        # Continuous soft root yaw & tilt bounding on v2 (works while speaking AND listening)
+        if is_v2:
+            max_yaw = math.radians(max(1.0, float(self.config.v2_max_root_yaw_deg)))
+            max_tilt = math.radians(max(1.0, float(self.config.v2_max_root_tilt_deg)))
+            idle_damp = idle_blend * self.config.idle_recenter_strength
             for k in range(quats.shape[0]):
                 qx, qy, qz, qw = (
                     float(quats[k, 0, 0]),
@@ -661,30 +826,39 @@ class FuyuForDuplexActing(nn.Module):
                     float(quats[k, 0, 3]),
                 )
                 yaw = math.atan2(2.0 * (qw * qy + qx * qz), 1.0 - 2.0 * (qy * qy + qz * qz))
-                q_unyaw = _axis_angle_to_quat((0.0, 1.0, 0.0), -damp * yaw)
-                ux, uy, uz, uw = _quat_mul(q_unyaw, (qx, qy, qz, qw))
+                sinp = max(-1.0, min(1.0, 2.0 * (qw * qx - qy * qz)))
+                pitch = math.asin(sinp)
+                roll = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qx * qx + qz * qz))
+                target_yaw = max_yaw * math.tanh(yaw / max_yaw) * (1.0 - idle_damp)
+                target_pitch = max_tilt * math.tanh(pitch / max_tilt) * (1.0 - 0.5 * idle_damp)
+                target_roll = max_tilt * math.tanh(roll / max_tilt) * (1.0 - 0.5 * idle_damp)
+                q_y = _axis_angle_to_quat((0.0, 1.0, 0.0), target_yaw)
+                q_p = _axis_angle_to_quat((1.0, 0.0, 0.0), target_pitch)
+                q_r = _axis_angle_to_quat((0.0, 0.0, 1.0), target_roll)
+                ux, uy, uz, uw = _quat_mul(q_y, _quat_mul(q_p, q_r))
                 nrm = math.sqrt(ux * ux + uy * uy + uz * uz + uw * uw) or 1.0
                 quats[k, 0, :] = (ux / nrm, uy / nrm, uz / nrm, uw / nrm)
 
-        # Soft probability blend between SemanticActingHead & live async teacher (no hard override!)
-        act_probs = torch.softmax(sem_out.act_logits[0], dim=-1)
-        if teacher_sig is not None and teacher_ready and self.config.live_semantic_teacher_alpha > 0.0:
-            n_acts = len(ACT_TAGS)
-            t_probs = torch.full(
-                (n_acts,),
-                (1.0 - teacher_sig.act_confidence) / max(n_acts, 1),
-                device=act_probs.device,
-                dtype=act_probs.dtype,
-            )
-            if teacher_sig.act_tag in ACT_TAGS:
-                t_idx = ACT_TAGS.index(teacher_sig.act_tag)
-                t_probs[t_idx] = t_probs[t_idx] + teacher_sig.act_confidence
-            alpha_t = self.config.live_semantic_teacher_alpha
-            act_probs = (1.0 - alpha_t) * act_probs + alpha_t * t_probs
+        # Prevent autoregressive Brownian drift of hips XZ and root yaw during prolonged silent idle
+        if idle_blend > 1e-4 and self.config.idle_recenter_strength > 0.0:
+            damp = idle_blend * self.config.idle_recenter_strength
+            if hips_np is not None:
+                hips_np[:, 0] *= 1.0 - damp
+                hips_np[:, 2] *= 1.0 - damp
+            if not is_v2:
+                for k in range(quats.shape[0]):
+                    qx, qy, qz, qw = (
+                        float(quats[k, 0, 0]),
+                        float(quats[k, 0, 1]),
+                        float(quats[k, 0, 2]),
+                        float(quats[k, 0, 3]),
+                    )
+                    yaw = math.atan2(2.0 * (qw * qy + qx * qz), 1.0 - 2.0 * (qy * qy + qz * qz))
+                    q_unyaw = _axis_angle_to_quat((0.0, 1.0, 0.0), -damp * yaw)
+                    ux, uy, uz, uw = _quat_mul(q_unyaw, (qx, qy, qz, qw))
+                    nrm = math.sqrt(ux * ux + uy * uy + uz * uz + uw * uw) or 1.0
+                    quats[k, 0, :] = (ux / nrm, uy / nrm, uz / nrm, uw / nrm)
 
-        act_idx = int(torch.argmax(act_probs).item())
-        act_conf = float(act_probs[act_idx].item())
-        act_tag = ACT_TAGS[act_idx]
         if self.config.procedural_prior_alpha > 0.5:
             act_tag = {
                 DuplexState.LISTENING: "listen_idle",
@@ -803,5 +977,13 @@ class FuyuForDuplexActing(nn.Module):
             recent_text=recent_text,
             model_audio_ring=state.model_audio_ring,
             user_audio_ring=state.user_audio_ring,
+            chunk_ensemble_buf=ens_buf,
+            active_chunk=active_chunk,
+            active_chunk_cursor=active_cursor,
+            prev_chunk_tail=prev_tail,
+            xfade_cursor=xfade_cursor,
+            prev_act_tag=act_tag,
+            prev_hips_pos_1=hips_p1,
+            prev_hips_pos_2=hips_p2,
         )
         return packet, next_state

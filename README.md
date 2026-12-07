@@ -14,6 +14,62 @@
    - **Stage 0 (`CausalVRMMotionVAE`)**: 512-dim, 4-ResBlock strictly causal VAE with per-timestep `ChannelLayerNorm` (infinite-stream causality) and a strictly causal 30 Hz temporal refinement head, compressing 30 Hz VRM 6D rotations into 7.5 Hz 64-D latents with hand/head-weighted differentiable VRM Forward Kinematics + physical-unit velocity/acceleration/jerk and tick-boundary continuity losses, speaker-disjoint validation, warmup cosine LR, EMA weights, and `--resume` support.
    - **Stage 1 (`SemanticActingHead` + `MotionMeanFlowHead`)**: Causal temporal GRU semantic head (salience-weighted emotion + focal act loss + rare-act weighted window sampling) paired with a CFG-capable `MotionMeanFlowHead` conditioned on `h_t`, `audio_latent`, `user_audio_latent`, semantic signals, and 4-tick motion history `z_{t-4:t-1}` with temporal velocity smoothness loss.
 
+## Native Fuyu v2 (`full_body_52 + Face`, Action-Chunk MeanFlow DiT & Joint `Haru-4B` LoRA)
+
+Native Fuyu v2 upgrades Fuyu from 22-bone upper-body speech-only acting to a **52-bone full-body (including 30 articulated fingers) + 27-D facial expression/gaze** model trained across **BEAT2**, **Motion-X++**, and **Seamless Interaction** (`7,516` `.npz` files on RTX 5090: `2,226` BEAT2 + `5,050` Motion-X++ + `240` Seamless):
+
+1. **Factored Causal VRM VAE (`FactoredCausalVRMVAE`)**:
+   Separate causal **96-D Body VAE** (`hidden=768`, 52 VRM bones + hips delta + foot contacts, tracking-spike sanitizer + outlier-masked derivative & foot-skate losses) and **16-D Face VAE** (27-D VRM expressions + gaze + blink) producing a **112-D** 7.5 Hz motion+face latent (`32.29M` params; `bvel=0.99×` BEAT2, `face_mae=0.0033` BEAT2 / `0.0126` Seamless).
+2. **Action-Chunk MeanFlow DiT (`ActionChunkMeanFlowDiT`)**:
+   `H=12` ticks (`1.6 s`) receding-horizon DiT (`d=512`, `6L`, `8` heads, `36.19M` params) with `K=6` history ticks, independent modality dropout, **disentangled dual-CFG** (`cfg_sem=1.75`, `cfg_aud=1.25`), and an auxiliary `MotionTextContrastiveHead` for text-to-gesture grounding.
+3. **Joint `Haru-4B` PEFT LoRA + Native 4th Stream (`MotionStreamProjector`)**:
+   Adapts `Haru-4B` (`rank=16`, `9.83M` LoRA params = `0.233%` across attention + GatedDeltaNet projections) with a zero-initialized `MotionStreamProjector(112 -> 2560)` feeding `z_{t-1}` back into the LM residual stream, regularized by single-model `disable_adapter()` frozen-teacher top-256+`PAD/EOP` KL and audio MeanFlow head MSE (`val_kl_top256_pad=0.01099`, `val_pad_eop_agreement=99.87%`, `val_audio_head_mse=0.015747`).
+4. **Pure `torch + safetensors` Local LoRA Merge (`lora_merge.py`)**:
+   Merges the compact `38 MB` PEFT adapter directly into cached `higurashi-ai/Haru-4B` (`model.safetensors`) for native Apple Silicon `haru_mlx` inference (`59.45 ms` avg / `63.59 ms` p95 / `64.84 ms` max in `bf16` — `2.2×` faster than the `133.3 ms` 7.5 Hz frame budget).
+
+### Verified Evaluation Summary
+
+| Metric | v1 Baseline (`upper_body_22`) | v2 Stage 1 (Frozen `Haru-4B` + DiT, `full_body_52`) | v2 Stage 2 (`Haru-4B` LoRA + `motion_proj`, `full_body_52`) |
+| --- | ---: | ---: | ---: |
+| BEAT2 VAE MPJPE / Body Rot | `20.74 mm` / `9.76°` (22 bones) | `33.55 mm` / `8.68°` (52 bones) | `33.55 mm` / `8.68°` (52 bones) |
+| BEAT2 Gen/GT Jerk Ratio | `1.106×` | `1.087×` | **`1.040×`** |
+| BEAT2 FK Diversity Ratio | `0.910×` | `0.951×` | **`0.962×`** |
+| BEAT2 Beat Consistency | `0.555` | **`0.834`** | `0.830` |
+| BEAT2 Emotion MAE / Act Acc | `0.080` / `82.4%` | `0.108` / `74.6%` | `0.094` / `74.0%` |
+| Motion-X++ Gen 32-way R@1 / R@3* | — | `68.2%` / `93.2%` | `50.2%` / `78.5%` |
+| Seamless VAE MPJPE / Body Rot | — | `32.02 mm` / `6.91°` | `32.02 mm` / `6.91°` |
+| Barge-in Hand Speed Drop Ratio | `0.719` | `0.775` | **`0.718`** |
+| 30 s Silent Idle Drift (XZ / Yaw) | — | `0.69 cm` / `0.37°` | `1.78 cm` max (`1.04 cm` mean) / `0.53°` |
+| Live Apple Silicon MLX Latency | `50.2 ms` avg / `58.5 ms` p95 | — | **`59.45 ms` avg / `63.59 ms` p95 (`bf16`)** |
+
+*\*`metrics_v2.py` evaluates both v2 checkpoints against cached frozen base `Haru-4B` hidden states (`haru_hidden`) and computes Motion-X++ retrieval using the checkpoint's co-trained contrastive head (GT probe `R@3 = 24.2–25.0%`).*
+
+### CUDA (`--backend torch`) Training & Local Apple Silicon MLX Serving (v2)
+
+```bash
+# 1. Prepare multi-source corpora on CUDA (Linux RTX 5090 / A100 / L4)
+python -m fuyu.data.prepare_motionx --backend torch --out-dir data/motionx_vrm
+python -m fuyu.data.prepare_seamless --backend torch --download-shards 0 1 2 3 --out-dir data/seamless_vrm
+python -m fuyu.data.prepare_beat2 --backend torch \
+  --subsets beat_english_v2.0.0 beat_japanese_v2.0.0 beat_chinese_v2.0.0 beat_spanish_v2.0.0 \
+  --max-clips 700 66 180 52 --storage-profile full_body_52 --include-duplex --out-dir data/beat2_vrm
+
+# 2. Phase 2 -> Phase 3 -> Phase 4 -> Phase 5 (CUDA)
+python -m fuyu.train.train_motion_vae_v2 --body-latent-dim 96 --body-hidden-dim 768 --epochs 100 --device cuda
+python -m fuyu.train.train_acting_v2 --vae-ckpt checkpoints/v2_stage0_factored_vae.pt --epochs 60 --device cuda
+python -m fuyu.train.train_joint_lora --stage1-ckpt checkpoints/v2_stage1_action_dit.pt --steps 1200 --device cuda
+python -m fuyu.eval.metrics_v2 --ckpt checkpoints/v2_stage2_action_dit.pt --out outputs/v2_eval_metrics.json --device cuda
+
+# 3. Merge LoRA locally on Mac & launch live Native Fuyu v2 MLX server
+uv run python -m fuyu.modeling.lora_merge \
+  --base higurashi-ai/Haru-4B --adapter checkpoints/v2_haru_lora_adapter --out checkpoints/v2_haru_lora_merged
+uv run fuyu-server --backend mlx \
+  --ckpt checkpoints/v2_stage2_action_dit.pt \
+  --haru-model checkpoints/v2_haru_lora_merged \
+  --motion-proj checkpoints/v2_motion_proj.pt \
+  --profile full_body_52 --port 8765
+```
+
 ## Standardized Output Formats
 
 1. **Real-Time Duplex Stream (`fuyu.duplex.v1`)**: WebSocket MessagePack / JSON packets emitted every `133.33 ms`, containing `duplex_state`, `text_delta`, 24 kHz `audio`, `semantic` state, and 4 `vrm_subframes` @ 30 Hz.

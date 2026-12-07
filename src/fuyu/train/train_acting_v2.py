@@ -12,9 +12,11 @@ across `BEAT2 + Motion-X++ + Seamless Interaction` with:
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -29,13 +31,13 @@ from fuyu.train.train_motion_vae import (
     select_device,
 )
 from fuyu.vrm.kinematics import forward_kinematics, rot6d_to_matrix, unpack_motion_vector
-from fuyu.vrm.spec import VRM_FRAME_RATE_HZ, get_vrm_profile
+from fuyu.vrm.spec import ACT_TAGS, VRM_FRAME_RATE_HZ, get_vrm_profile
 
 
 def load_frozen_factored_vae(
     vae_ckpt_path: Path,
     device: torch.device,
-) -> tuple[FactoredCausalVRMVAE, dict]:
+) -> tuple[FactoredCausalVRMVAE, dict, torch.Tensor, torch.Tensor]:
     ckpt = torch.load(vae_ckpt_path, map_location=device, weights_only=True)
     cfg = ckpt.get("config") or {}
     vae = FactoredCausalVRMVAE(
@@ -52,7 +54,58 @@ def load_frozen_factored_vae(
     vae.eval()
     for p in vae.parameters():
         p.requires_grad_(False)
-    return vae, cfg
+    z_mean = ckpt.get("latent_mean")
+    z_std = ckpt.get("latent_std")
+    if z_mean is None or z_std is None:
+        z_mean_t = torch.zeros((vae.total_latent_dim,), device=device, dtype=torch.float32)
+        z_std_t = torch.ones((vae.total_latent_dim,), device=device, dtype=torch.float32)
+    else:
+        z_mean_t = z_mean.to(device=device, dtype=torch.float32).reshape(-1)
+        z_std_t = z_std.to(device=device, dtype=torch.float32).reshape(-1).clamp(min=0.15)
+    return vae, cfg, z_mean_t, z_std_t
+
+
+def _compute_multi_source_act_weights(
+    sources: list[tuple[str, list[Path], float]],
+    max_files_per_source: int = 500,
+    min_w: float = 0.4,
+    max_w: float = 6.0,
+) -> torch.Tensor:
+    counts = np.zeros((len(ACT_TAGS),), dtype=np.float64)
+    for _src_name, files, _w in sources:
+        stride = max(1, len(files) // max_files_per_source)
+        for p in files[::stride][:max_files_per_source]:
+            try:
+                with np.load(p, allow_pickle=False) as d:
+                    if "act_idx" not in d:
+                        continue
+                    ids = np.asarray(d["act_idx"]).reshape(-1)
+                    valid = ids[(ids >= 0) & (ids < len(ACT_TAGS))]
+                    if valid.size:
+                        counts += np.bincount(valid, minlength=len(ACT_TAGS))
+            except Exception:
+                continue
+    present = counts > 0
+    if not np.any(present):
+        return torch.ones((len(ACT_TAGS),), dtype=torch.float32)
+    med = float(np.median(counts[present]))
+    w = np.ones((len(ACT_TAGS),), dtype=np.float32)
+    for i in range(len(ACT_TAGS)):
+        if counts[i] > 0:
+            w[i] = float(np.clip(math.sqrt(med / float(counts[i])), min_w, max_w))
+    return torch.from_numpy(w)
+
+
+def _macro_f1(preds: np.ndarray, targets: np.ndarray, num_classes: int) -> float:
+    f1s: list[float] = []
+    for c in range(num_classes):
+        tp = int(np.sum((preds == c) & (targets == c)))
+        fp = int(np.sum((preds == c) & (targets != c)))
+        fn = int(np.sum((preds != c) & (targets == c)))
+        if tp + fn == 0:
+            continue
+        f1s.append((2.0 * tp) / max(2.0 * tp + fp + fn, 1.0))
+    return float(np.mean(f1s)) if f1s else 0.0
 
 
 @torch.no_grad()
@@ -64,14 +117,18 @@ def evaluate_acting_v2(
     mx_val_loader: DataLoader | None,
     beat_val_loader: DataLoader | None,
     device: torch.device,
+    z_mean: torch.Tensor,
+    z_std: torch.Tensor,
 ) -> dict[str, float]:
-    """Quick validation: Motion-X++ generated 32-way R@1/R@3 + BEAT2 generated/GT jerk & diversity."""
+    """Validation: Motion-X++ honest frozen-probe R@3, BEAT2 val_mf_loss, act_macro_f1, & multi-tick rollout jerk."""
     dit.eval()
     sem_head.eval()
     ctr_head.eval()
     metrics: dict[str, float] = {}
     k_hist = dit.history_ticks
     horizon = dit.chunk_horizon
+    zm = z_mean.view(1, 1, -1)
+    zs = z_std.view(1, 1, -1)
 
     # 1. Held-out Motion-X++ text-to-motion retrieval using GENERATED chunks from caption_emb
     if mx_val_loader is not None:
@@ -86,10 +143,10 @@ def evaluate_acting_v2(
             h_seq = batch["haru_hidden"].to(device, non_blocking=True)
             cap_emb = batch["caption_emb"].to(device, non_blocking=True)
 
-            z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)  # (B, T, 80)
-            t_idx = min(k_hist, z_mu.shape[1] - horizon)
-            t_idx = max(0, t_idx)
-            gt_chunk = z_mu[:, t_idx : t_idx + horizon, :]
+            z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)
+            z_n = (z_mu - zm) / zs
+            t_idx = max(0, min(k_hist, z_n.shape[1] - horizon))
+            gt_chunk = z_n[:, t_idx : t_idx + horizon, :]
             if gt_chunk.shape[1] < horizon:
                 continue
 
@@ -104,7 +161,7 @@ def evaluate_acting_v2(
                 act_embed=sem_out.act_embed[:, -1, :],
                 z_history=None,
                 steps=4,
-                cfg_sem=1.75,
+                cfg_sem=1.65,
                 cfg_aud=0.0,
                 noise_scale=0.5,
                 has_audio=False,
@@ -124,9 +181,12 @@ def evaluate_acting_v2(
             metrics["mx_gen_r5"] = gen_r["r_at_5"]
             metrics["mx_gt_r3"] = gt_r["r_at_3"]
 
-    # 2. Held-out BEAT2 generated vs GT jerk ratio & FK diversity
+    # 2. Held-out BEAT2 val_mf_loss, act_macro_f1, and multi-tick semi-open-loop rollout jerk & FK diversity
     if beat_val_loader is not None:
         profile = get_vrm_profile(vae.profile_name)
+        val_mfs: list[float] = []
+        act_preds: list[np.ndarray] = []
+        act_tgts: list[np.ndarray] = []
         gen_jerk_sum = 0.0
         gt_jerk_sum = 0.0
         gen_div_list: list[torch.Tensor] = []
@@ -140,30 +200,77 @@ def evaluate_acting_v2(
             h_seq = batch["haru_hidden"].to(device, non_blocking=True)
             aud_seq = batch["audio_latent"].to(device, non_blocking=True)
             uaud_seq = batch["user_audio_latent"].to(device, non_blocking=True)
+            has_face = batch["has_face_mask"].to(device, non_blocking=True)
+            tgt_act = batch["act_idx"].to(device, non_blocking=True)
 
             z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)
-            if z_mu.shape[1] < k_hist + horizon:
+            z_n = (z_mu - zm) / zs
+            if z_n.shape[1] < k_hist + horizon:
                 continue
-            z_hist = z_mu[:, :k_hist, :]
-            gt_chunk = z_mu[:, k_hist : k_hist + horizon, :]
-            sem_out = sem_head(h_seq[:, : k_hist + 1, :])
-            z_gen = dit.sample_chunk(
+            sem_out = sem_head(h_seq.float())
+            act_preds.append(sem_out.act_logits.argmax(dim=-1).cpu().numpy().reshape(-1))
+            act_tgts.append(tgt_act.cpu().numpy().reshape(-1))
+
+            z_hist = z_n[:, :k_hist, :]
+            gt_chunk = z_n[:, k_hist : k_hist + horizon, :]
+            c_v, htok_v = dit.encode_conditions(
                 h_t=h_seq[:, k_hist, :],
                 audio_latent_t=aud_seq[:, k_hist, :],
                 user_audio_latent_t=uaud_seq[:, k_hist, :],
-                emotion_weights=sem_out.emotion_weights[:, -1, :],
-                valence_arousal=sem_out.valence_arousal[:, -1, :],
-                act_embed=sem_out.act_embed[:, -1, :],
+                emotion_weights=sem_out.emotion_weights[:, k_hist, :],
+                valence_arousal=sem_out.valence_arousal[:, k_hist, :],
+                act_embed=sem_out.act_embed[:, k_hist, :],
                 z_history=z_hist,
-                steps=4,
-                cfg_sem=1.75,
-                cfg_aud=1.25,
-                noise_scale=0.65,
-                has_audio=True,
+                has_audio_mask=torch.ones((z_n.shape[0],), device=device, dtype=torch.bool),
             )
-            gen_mot, _ = vae.decode(torch.cat((z_hist, z_gen), dim=1))
-            gt_mot, _ = vae.decode(torch.cat((z_hist, gt_chunk), dim=1))
-            # Slice out generated horizon frames (skip history prefix)
+            mf_v, _, _ = dit.compute_chunk_meanflow_loss(
+                gt_chunk, c_v, htok_v, z_hist_last=z_hist[:, -1, :], has_face_mask=has_face[:, k_hist : k_hist + horizon]
+            )
+            val_mfs.append(float(mf_v.item()))
+
+            # Multi-tick semi-open-loop rollout (K=4 ticks + 2-tick cosine xfade) over 20 ticks
+            roll_len = min(20, z_n.shape[1] - k_hist)
+            zh_roll = z_hist.clone()
+            gen_seq_n: list[torch.Tensor] = []
+            active_ch: torch.Tensor | None = None
+            prev_tail: torch.Tensor | None = None
+            cur = 0
+            xf_i = 0
+            for step_i in range(roll_len):
+                ti = k_hist + step_i
+                if active_ch is None or cur >= 4:
+                    if active_ch is not None and cur < active_ch.shape[1]:
+                        prev_tail = active_ch[:, cur : cur + 2, :]
+                        xf_i = 0
+                    active_ch = dit.sample_chunk(
+                        h_t=h_seq[:, ti, :],
+                        audio_latent_t=aud_seq[:, ti, :],
+                        user_audio_latent_t=uaud_seq[:, ti, :],
+                        emotion_weights=sem_out.emotion_weights[:, ti, :],
+                        valence_arousal=sem_out.valence_arousal[:, ti, :],
+                        act_embed=sem_out.act_embed[:, ti, :],
+                        z_history=zh_roll,
+                        steps=4,
+                        cfg_sem=1.65,
+                        cfg_aud=1.0,
+                        noise_scale=0.55,
+                        has_audio=True,
+                    )
+                    cur = 0
+                z_step = active_ch[:, cur, :]
+                cur += 1
+                if prev_tail is not None and xf_i < prev_tail.shape[1]:
+                    w = 0.5 * (1.0 - math.cos(math.pi * (xf_i + 1) / (prev_tail.shape[1] + 1)))
+                    z_step = (1.0 - w) * prev_tail[:, xf_i, :] + w * z_step
+                    xf_i += 1
+                gen_seq_n.append(z_step)
+                zh_roll = torch.cat((zh_roll[:, 1:, :], z_step.unsqueeze(1)), dim=1)
+
+            z_gen_seq = torch.stack(gen_seq_n, dim=1) * zs + zm
+            z_gt_seq = z_mu[:, k_hist : k_hist + roll_len, :]
+            z_hist_raw = z_mu[:, :k_hist, :]
+            gen_mot, _ = vae.decode(torch.cat((z_hist_raw, z_gen_seq), dim=1))
+            gt_mot, _ = vae.decode(torch.cat((z_hist_raw, z_gt_seq), dim=1))
             off30 = k_hist * 4
             gen_mot = gen_mot[:, off30:, :]
             gt_mot = gt_mot[:, off30:, :]
@@ -186,6 +293,10 @@ def evaluate_acting_v2(
         if n_b > 0:
             gj = gen_jerk_sum / n_b
             tj = gt_jerk_sum / n_b
+            metrics["val_mf_loss"] = float(np.mean(val_mfs))
+            metrics["beat_act_f1"] = _macro_f1(
+                np.concatenate(act_preds), np.concatenate(act_tgts), len(ACT_TAGS)
+            )
             metrics["beat_gen_jerk"] = gj
             metrics["beat_gt_jerk"] = tj
             metrics["beat_jerk_ratio"] = gj / max(tj, 1e-6)
@@ -206,21 +317,21 @@ def train_acting_v2(
     beat2_dir: Path | None = Path("data/beat2_vrm"),
     motionx_dir: Path | None = Path("data/motionx_vrm"),
     seamless_dir: Path | None = Path("data/seamless_vrm"),
-    weights: tuple[float, float, float] = (0.45, 0.35, 0.20),
+    weights: tuple[float, float, float] = (0.50, 0.25, 0.25),
     output_path: Path = Path("checkpoints/v2_stage1_action_dit.pt"),
     d_model: int = 512,
     num_layers: int = 6,
     num_heads: int = 8,
     chunk_horizon: int = 12,
     history_ticks: int = 6,
-    epochs: int = 60,
+    epochs: int = 80,
     batch_size: int = 64,
-    epoch_samples: int = 20000,
+    epoch_samples: int = 24000,
     window_ticks: int = 32,
     lr: float = 2e-4,
     w_rollout: float = 0.35,
     w_ctr: float = 0.15,
-    w_sem: float = 0.5,
+    w_sem: float = 0.75,
     ema_decay: float = 0.995,
     val_ratio: float = 0.15,
     lazy_cache_size: int = 64,
@@ -236,7 +347,9 @@ def train_acting_v2(
     use_amp = device.type == "cuda" and amp_dtype_str != "none"
     amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
 
-    vae, vae_cfg = load_frozen_factored_vae(vae_ckpt, device=device)
+    vae, vae_cfg, z_mean, z_std = load_frozen_factored_vae(vae_ckpt, device=device)
+    zm_view = z_mean.view(1, 1, -1)
+    zs_view = z_std.view(1, 1, -1)
     profile_name = vae.profile_name
 
     train_sources: list[tuple[str, list[Path], float]] = []
@@ -333,7 +446,13 @@ def train_acting_v2(
     # Wrap all trainable modules for clean EMA + checkpointing
     bundle = nn.ModuleDict({"action_dit": dit, "semantic_head": sem_head, "contrastive_head": ctr_head})
     ema = ModelEMA(bundle, decay=ema_decay)
-    sem_criterion = SemanticActingLoss(focal_gamma=1.5).to(device)
+    act_class_w = _compute_multi_source_act_weights(train_sources, min_w=0.4, max_w=6.0)
+    print(
+        f"[DiT v2] Act class weights min={act_class_w.min():.2f} max={act_class_w.max():.2f} "
+        f"| z_std mean={z_std.mean():.3f}",
+        flush=True,
+    )
+    sem_criterion = SemanticActingLoss(act_class_weights=act_class_w, focal_gamma=1.5).to(device)
 
     optimizer = torch.optim.AdamW(bundle.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = make_warmup_cosine_scheduler(optimizer, total_epochs=epochs)
@@ -390,7 +509,8 @@ def train_acting_v2(
             tgt_blink = batch["blink"].to(device, non_blocking=True)
 
             with torch.no_grad():
-                z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)  # (B, T, 80)
+                z_mu_raw, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)
+                z_mu = (z_mu_raw - zm_view) / zs_view
 
             # Random anchor tick t_a in [history_ticks, max_anchor]
             t_a = int(torch.randint(history_ticks, max_anchor + 1, (1,)).item())
@@ -406,6 +526,11 @@ def train_acting_v2(
 
             optimizer.zero_grad(set_to_none=True)
             sem_out = sem_head(h_seq.float())
+            # Scheduled GT act_embed teacher-forcing (0.75 -> 0.35) so every ACT_TAG carves a distinct gesture mode
+            tf_prob = 0.75 - 0.40 * (float(epoch - 1) / float(max(epochs - 1, 1)))
+            gt_act_emb = sem_head.act_embedding_table[tgt_act.clamp(0, len(ACT_TAGS) - 1)]
+            use_gt_act = (torch.rand((tgt_act.shape[0], 1, 1), device=device) < tf_prob)
+            cond_act_emb = torch.where(use_gt_act, gt_act_emb, sem_out.act_embed)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 c0, htok0 = dit.encode_conditions(
                     h_t=h_seq[:, t_a, :],
@@ -413,7 +538,7 @@ def train_acting_v2(
                     user_audio_latent_t=uaud_seq[:, t_a, :],
                     emotion_weights=sem_out.emotion_weights[:, t_a, :],
                     valence_arousal=sem_out.valence_arousal[:, t_a, :],
-                    act_embed=sem_out.act_embed[:, t_a, :],
+                    act_embed=cond_act_emb[:, t_a, :],
                     z_history=z_hist_noisy,
                     has_audio_mask=has_audio[:, t_a],
                 )
@@ -439,7 +564,7 @@ def train_acting_v2(
                         user_audio_latent_t=uaud_seq[:, t_a + 1, :],
                         emotion_weights=sem_out.emotion_weights[:, t_a + 1, :],
                         valence_arousal=sem_out.valence_arousal[:, t_a + 1, :],
-                        act_embed=sem_out.act_embed[:, t_a + 1, :],
+                        act_embed=cond_act_emb[:, t_a + 1, :],
                         z_history=z_hist1,
                         has_audio_mask=has_audio[:, t_a + 1],
                     )
@@ -451,7 +576,7 @@ def train_acting_v2(
                         has_face_mask=face_m1,
                     )
 
-            # FP32 semantic + contrastive losses
+            # FP32 semantic + honest contrastive losses (ctr_head trained strictly on GT; frozen when guiding z0_hat)
             with torch.amp.autocast(device_type=device.type, enabled=False):
                 sem_losses = sem_criterion(
                     sem_out,
@@ -463,10 +588,13 @@ def train_acting_v2(
                 )
                 has_cap = cap_emb.abs().sum(dim=-1) > 1e-4
                 loss_ctr_gt = ctr_head(tgt_chunk0.float(), cap_emb.float(), valid_mask=has_cap)
-                # Also align low-noise predicted chunks to caption_emb for strong generated R@3
                 low_noise_cap = has_cap & (t_flow0 < 0.65)
+                for p in ctr_head.parameters():
+                    p.requires_grad_(False)
                 loss_ctr_pred = ctr_head(z0_hat0.float(), cap_emb.float(), valid_mask=low_noise_cap)
-                loss_ctr = 0.5 * loss_ctr_gt + 0.5 * loss_ctr_pred
+                for p in ctr_head.parameters():
+                    p.requires_grad_(True)
+                loss_ctr = loss_ctr_gt + 0.35 * loss_ctr_pred
 
                 loss = (
                     loss_mf0.float()
@@ -499,17 +627,17 @@ def train_acting_v2(
             orig_sd = {k: v.detach().clone() for k, v in bundle.state_dict().items()}
             ema.load_into(bundle)
             val_m = evaluate_acting_v2(
-                vae, dit, sem_head, ctr_head, mx_val_loader, beat_val_loader, device=device
+                vae, dit, sem_head, ctr_head, mx_val_loader, beat_val_loader, device=device, z_mean=z_mean, z_std=z_std
             )
             r3 = val_m.get("mx_gen_r3", 0.0)
             jr = val_m.get("beat_jerk_ratio", 1.0)
             fdr = val_m.get("beat_fk_div_ratio", 1.0)
-            # Composite score favoring high Motion-X++ R@3 while keeping jerk ratio near 1.0
-            score = r3 - 0.15 * abs(jr - 1.0) - 0.10 * abs(fdr - 1.0)
+            val_mf = val_m.get("val_mf_loss", 1.0)
+            act_f1 = val_m.get("beat_act_f1", 0.0)
+            score = -2.0 * val_mf + 0.5 * r3 + 0.4 * act_f1 - 0.25 * abs(jr - 1.0) - 0.20 * abs(fdr - 1.0)
             msg += (
-                f" | VAL mx_gen_R@1={val_m.get('mx_gen_r1', 0.0):.3f} "
-                f"R@3={r3:.3f} (gt_R@3={val_m.get('mx_gt_r3', 0.0):.3f}) "
-                f"jerk_ratio={jr:.2f}x fk_div={fdr:.2f}x"
+                f" | VAL mf={val_mf:.4f} act_f1={act_f1:.3f} mx_R@3={r3:.3f} (gt={val_m.get('mx_gt_r3', 0.0):.3f}) "
+                f"jerk={jr:.2f}x div={fdr:.2f}x"
             )
             if score > best_metric:
                 best_metric = score
@@ -518,6 +646,8 @@ def train_acting_v2(
                         "checkpoint_version": "fuyu.v2",
                         "factored_vae": vae.state_dict(),
                         "vae_config": vae_cfg,
+                        "latent_mean": z_mean.detach().cpu(),
+                        "latent_std": z_std.detach().cpu(),
                         "action_dit": dit.state_dict(),
                         "dit_config": dit.config_dict(),
                         "semantic_head": sem_head.state_dict(),

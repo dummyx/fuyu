@@ -348,6 +348,18 @@ class DuplexActingDataset(Dataset):
 
         if "haru_hidden" in data:
             sample["haru_hidden"] = _slice_75("haru_hidden", (2560,), torch.float32)
+        elif "dialogue_embs" in data:
+            d_embs = torch.from_numpy(np.asarray(data["dialogue_embs"], dtype=np.float32))
+            if d_embs.ndim == 2 and d_embs.shape[0] > 0 and not self.deterministic and float(torch.rand(1).item()) < 0.75:
+                pick_i = int(torch.randint(0, d_embs.shape[0], (1,)).item())
+                row = d_embs[pick_i : pick_i + 1]
+                row = row + torch.randn_like(row) * (0.015 * row.std().clamp(min=1e-4))
+                sample["haru_hidden"] = row.expand(self.window_ticks, -1).contiguous()
+            elif "caption_emb" in data:
+                cap_e = torch.from_numpy(np.asarray(data["caption_emb"], dtype=np.float32)).reshape(1, -1)
+                sample["haru_hidden"] = cap_e.expand(self.window_ticks, -1).contiguous()
+            else:
+                sample["haru_hidden"] = d_embs[0:1].expand(self.window_ticks, -1).contiguous()
         elif "caption_emb" in data:
             cap_e = torch.from_numpy(np.asarray(data["caption_emb"], dtype=np.float32)).reshape(1, -1)
             sample["haru_hidden"] = cap_e.expand(self.window_ticks, -1).contiguous()
@@ -367,6 +379,19 @@ class DuplexActingDataset(Dataset):
         if "has_audio_mask" in data:
             sample["has_audio_mask"] = _slice_75("has_audio_mask", (), torch.bool)
         else:
+            sample["has_audio_mask"] = torch.ones(self.window_ticks, dtype=torch.bool)
+
+        src_raw = str(data["source_kind"].item()) if "source_kind" in data else "beat2"
+        # Bridge curated Motion-X++ directly into the live has_audio=True duplex manifold 60% of the time
+        if (
+            src_raw == "motionx"
+            and "silence_audio_latent" in data
+            and not self.deterministic
+            and float(torch.rand(1).item()) < 0.60
+        ):
+            sil_l = torch.from_numpy(np.asarray(data["silence_audio_latent"], dtype=np.float32)).reshape(1, 64)
+            sample["audio_latent"] = sil_l.expand(self.window_ticks, -1) + torch.randn(self.window_ticks, 64) * 0.02
+            sample["user_audio_latent"] = sil_l.expand(self.window_ticks, -1) + torch.randn(self.window_ticks, 64) * 0.02
             sample["has_audio_mask"] = torch.ones(self.window_ticks, dtype=torch.bool)
 
         if "face_30hz" in data:
@@ -401,7 +426,6 @@ class DuplexActingDataset(Dataset):
         else:
             sample["caption_emb"] = torch.zeros(2560, dtype=torch.float32)
 
-        src_raw = str(data["source_kind"].item()) if "source_kind" in data else "beat2"
         src_map = {"beat2": 0, "motionx": 1, "seamless": 2}
         sample["source_id"] = torch.tensor(src_map.get(src_raw, 0), dtype=torch.long)
         return sample

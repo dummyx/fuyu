@@ -29,28 +29,74 @@ from fuyu.vrm.kinematics import forward_kinematics, rot6d_to_matrix, unpack_moti
 from fuyu.vrm.spec import VRM_FRAME_RATE_HZ, VRM_SUBFRAMES_PER_TICK, VRMProfile, get_vrm_profile
 
 
+def _gaussian_smooth_1d(seq: torch.Tensor, sigma: float, half_width: int) -> torch.Tensor:
+    """Zero-phase reflect-padded 1D Gaussian low-pass filter on `(T, C)` tensor."""
+    t_len, channels = seq.shape
+    hw = min(half_width, max(0, (t_len - 1) // 2))
+    if hw <= 0 or sigma <= 0.0:
+        return seq
+    offs = torch.arange(-hw, hw + 1, device=seq.device, dtype=torch.float32)
+    kernel = torch.exp(-0.5 * (offs / sigma) ** 2)
+    kernel = kernel / kernel.sum()
+    k = kernel.view(1, 1, -1).expand(channels, 1, -1)
+    x_in = seq.float().transpose(0, 1).unsqueeze(0)  # (1, C, T)
+    x_pad = F.pad(x_in, (hw, hw), mode="reflect")
+    y = F.conv1d(x_pad, k, groups=channels)
+    return y[0].transpose(0, 1).to(seq.dtype)
+
+
+def _orthonormalize_rot6d(r6_flat: torch.Tensor, num_bones: int) -> torch.Tensor:
+    """Gram-Schmidt re-orthonormalize `(T, num_bones * 6)` back onto valid `SO(3)` 6D columns."""
+    r6 = r6_flat.float().reshape(-1, num_bones, 6)
+    a1 = r6[..., :3]
+    a2 = r6[..., 3:6]
+    b1 = F.normalize(a1, dim=-1, eps=1e-6)
+    proj = (b1 * a2).sum(dim=-1, keepdim=True) * b1
+    b2 = F.normalize(a2 - proj, dim=-1, eps=1e-6)
+    return torch.cat((b1, b2), dim=-1).reshape(-1, num_bones * 6).to(r6_flat.dtype)
+
+
 def sanitize_motion_window(
     motion_30hz: torch.Tensor,
     profile: VRMProfile,
-    max_hips_m: float = 0.65,
-    max_step_m: float = 0.25,
+    max_hips_m: float = 0.45,
+    max_step_m: float = 0.15,
+    hips_jerk_thresh: float = 60.0,
+    rot_jerk_thresh: float = 18000.0,
 ) -> torch.Tensor:
-    """Repair 1-frame hips tracking teleport spikes and center wide walking offsets.
+    """Repair tracking spikes and adaptively low-pass denoise jittery monocular/SMPL-H sources.
 
-    - Leaves clean standing conversational clips (e.g. BEAT2 with |hips| <= 0.35 m and smooth steps)
-      bit-for-bit unchanged.
-    - Repairs single/multi-frame teleport jumps (||hips[t] - hips[t-1]|| > max_step_m = 7.5 m/s)
-      such as SMPL-H monocular depth spikes in Seamless Interaction.
-    - Centers walking windows whose median XZ exceeds 0.35 m and clamps hips XYZ to ±max_hips_m.
+    - Leaves clean standing optical-mocap clips (e.g. BEAT2 with |hips| <= 0.35 m, hips jerk <= 60 m/s³,
+      rot6d jerk <= 18,000, and smooth steps) bit-for-bit unchanged.
+    - Repairs single/multi-frame teleport jumps (||hips[t] - hips[t-1]|| > max_step_m).
+    - Adaptively Gaussian-smooths high-jerk `hips` flicker (e.g. Seamless 4,574 m/s³ -> < 25 m/s³).
+    - Adaptively Gaussian-smooths high-jerk monocular `rot6d` jitter (e.g. Motion-X++ 52k–68k -> ~6k)
+      and re-orthonormalizes every bone back onto `SO(3)`.
     """
-    if not profile.include_hips_position:
-        return motion_30hz
     squeeze = motion_30hz.ndim == 2
     x = motion_30hz.unsqueeze(0).clone() if squeeze else motion_30hz.clone()
-    lo = profile.num_bones * 6
+    bsz, t_len, _ = x.shape
+    rot_dim = profile.num_bones * 6
+
+    # 1. Adaptive zero-phase Gaussian smoothing on jittery monocular bone rotations (leaves BEAT2/Seamless untouched)
+    if t_len >= 7 and rot_jerk_thresh > 0.0:
+        r6_all = x[:, :, :rot_dim].float()
+        d3_rot = (
+            r6_all[:, 3:] - 3.0 * r6_all[:, 2:-1] + 3.0 * r6_all[:, 1:-2] - r6_all[:, :-3]
+        ) * (VRM_FRAME_RATE_HZ**3)
+        rot_jerks = torch.linalg.norm(d3_rot, dim=-1).mean(dim=-1)  # (B,)
+        if bool((rot_jerks > rot_jerk_thresh).any().item()):
+            for b in range(bsz):
+                if float(rot_jerks[b].item()) > rot_jerk_thresh:
+                    sm_r6 = _gaussian_smooth_1d(x[b, :, :rot_dim], sigma=1.6, half_width=5)
+                    x[b, :, :rot_dim] = _orthonormalize_rot6d(sm_r6, profile.num_bones)
+
+    if not profile.include_hips_position:
+        return x.squeeze(0) if squeeze else x
+
+    lo = rot_dim
     hi = lo + 3
     hips = x[:, :, lo:hi]  # (B, T, 3)
-    bsz, t_len, _ = hips.shape
 
     if t_len >= 2:
         med = hips.median(dim=1, keepdim=True).values  # (B, 1, 3)
@@ -67,13 +113,26 @@ def sanitize_motion_window(
                     continue
                 for t in range(1, t_len):
                     if float(torch.linalg.norm(hips[b, t] - hips[b, t - 1]).item()) > max_step_m:
-                        # Interpolate if next frame is clean relative to t-1, else carry forward
                         if t + 1 < t_len and float(
                             torch.linalg.norm(hips[b, t + 1] - hips[b, t - 1]).item()
                         ) <= 2.0 * max_step_m:
                             hips[b, t] = 0.5 * (hips[b, t - 1] + hips[b, t + 1])
                         else:
                             hips[b, t] = hips[b, t - 1]
+
+    # 2. Adaptive zero-phase Gaussian smoothing on high-jerk hips flicker (e.g. Seamless / Motion-X++)
+    if t_len >= 9 and hips_jerk_thresh > 0.0:
+        hf = hips.float()
+        d3_h = (hf[:, 3:] - 3.0 * hf[:, 2:-1] + 3.0 * hf[:, 1:-2] - hf[:, :-3]) * (VRM_FRAME_RATE_HZ**3)
+        h_jerks = torch.linalg.norm(d3_h, dim=-1).mean(dim=-1)  # (B,)
+        if bool((h_jerks > hips_jerk_thresh).any().item()):
+            for b in range(bsz):
+                if float(h_jerks[b].item()) > hips_jerk_thresh:
+                    sm_h = _gaussian_smooth_1d(hips[b], sigma=3.5, half_width=10)
+                    med_b = sm_h[:, [0, 2]].median(dim=0, keepdim=True).values
+                    sm_h[:, [0, 2]] = (sm_h[:, [0, 2]] - med_b).clamp(-0.25, 0.25)
+                    sm_h[:, 1] = sm_h[:, 1].clamp(-0.15, 0.15)
+                    hips[b] = sm_h
 
     # Center wide walking XZ offsets (leave standing clips with |med_xz| <= 0.35 m untouched)
     med_xz = hips[:, :, [0, 2]].median(dim=1, keepdim=True).values  # (B, 1, 2)
@@ -336,14 +395,14 @@ class FactoredVAELoss(nn.Module):
         self,
         profile_name: str = "full_body_52",
         w_rot6d: float = 5.0,
-        w_hips_pos: float = 2.5,
+        w_hips_pos: float = 3.0,
         w_fk: float = 6.0,
-        w_vel: float = 0.4,
-        w_acc: float = 0.25,
-        w_jerk: float = 0.15,
-        w_rot_vel: float = 0.25,
+        w_vel: float = 0.8,
+        w_acc: float = 0.4,
+        w_jerk: float = 0.3,
+        w_rot_vel: float = 0.45,
         w_kl: float = 1e-5,
-        w_foot_skate: float = 0.4,
+        w_foot_skate: float = 1.0,
         w_face: float = 1.5,
         w_face_vel: float = 0.25,
         max_gt_joint_speed_mps: float = 8.0,
@@ -361,6 +420,24 @@ class FactoredVAELoss(nn.Module):
             w_rot_vel=w_rot_vel,
             w_kl=w_kl,
         )
+        # Upweight wrists/hands, 30 finger bones, head/neck, and feet for crisp 52-bone accuracy
+        jw_list: list[float] = []
+        for bone in self.profile.bones:
+            if bone in ("leftHand", "rightHand"):
+                jw_list.append(2.5)
+            elif any(tok in bone for tok in ("Thumb", "Index", "Middle", "Ring", "Little")):
+                jw_list.append(2.2)
+            elif bone in ("head", "neck"):
+                jw_list.append(2.0)
+            elif bone in ("leftFoot", "rightFoot", "leftToes", "rightToes"):
+                jw_list.append(1.6)
+            elif bone in ("leftLowerArm", "rightLowerArm", "leftUpperArm", "rightUpperArm"):
+                jw_list.append(1.5)
+            else:
+                jw_list.append(1.0)
+        jw_t = torch.tensor(jw_list, dtype=torch.float32)
+        jw_t = jw_t / jw_t.mean().clamp(min=1e-6)
+        self.body_loss.joint_weights.copy_(jw_t.view(1, 1, -1, 1))
         self.w_kl_base = w_kl
         self.w_foot_skate = w_foot_skate
         self.w_face = w_face

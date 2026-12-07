@@ -38,6 +38,8 @@ from fuyu.vrm.kinematics import (
     unpack_motion_vector,
 )
 from fuyu.vrm.spec import (
+    ACT_TAG_TO_IDX,
+    ACT_TAGS,
     EMOTION_PRESETS,
     HARU_FRAME_SAMPLES,
     VRM_FRAME_RATE_HZ,
@@ -155,6 +157,8 @@ def _load_v2_modules(ckpt_path: Path, device: torch.device) -> tuple[
     ActionChunkMeanFlowDiT,
     SemanticActingHead,
     MotionTextContrastiveHead | None,
+    torch.Tensor,
+    torch.Tensor,
     dict,
 ]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
@@ -174,6 +178,8 @@ def _load_v2_modules(ckpt_path: Path, device: torch.device) -> tuple[
     vae.load_state_dict(ckpt["factored_vae"])
     vae.eval()
 
+    dit_sd = ckpt["action_dit"]
+    inferred_cm = "concat" if "sem_enc.0.weight" in dit_sd else "factored"
     dit = ActionChunkMeanFlowDiT(
         hidden_size=int(dcfg.get("hidden_size", 2560)),
         audio_latent_dim=int(dcfg.get("audio_latent_dim", 64)),
@@ -184,8 +190,9 @@ def _load_v2_modules(ckpt_path: Path, device: torch.device) -> tuple[
         d_model=int(dcfg.get("d_model", 512)),
         num_layers=int(dcfg.get("num_layers", 6)),
         num_heads=int(dcfg.get("num_heads", 8)),
+        cond_mode=str(dcfg.get("cond_mode", inferred_cm)),
     ).to(device)
-    dit.load_state_dict(ckpt["action_dit"])
+    dit.load_state_dict(dit_sd)
     dit.eval()
 
     sem_head = SemanticActingHead(hidden_size=2560, head_hidden_dim=512, act_embed_dim=64).to(device)
@@ -200,7 +207,16 @@ def _load_v2_modules(ckpt_path: Path, device: torch.device) -> tuple[
         ctr_head.load_state_dict(ckpt["contrastive_head"])
         ctr_head.eval()
 
-    return vae, dit, sem_head, ctr_head, ckpt
+    zm_raw = ckpt.get("latent_mean")
+    zs_raw = ckpt.get("latent_std")
+    if zm_raw is None or zs_raw is None:
+        z_mean = torch.zeros((vae.total_latent_dim,), device=device, dtype=torch.float32)
+        z_std = torch.ones((vae.total_latent_dim,), device=device, dtype=torch.float32)
+    else:
+        z_mean = zm_raw.to(device=device, dtype=torch.float32).reshape(-1)
+        z_std = zs_raw.to(device=device, dtype=torch.float32).reshape(-1).clamp(min=0.15)
+
+    return vae, dit, sem_head, ctr_head, z_mean, z_std, ckpt
 
 
 def _beat_consistency_score(hand_pos_30hz: torch.Tensor, audio_lat_75hz: torch.Tensor) -> float:
@@ -255,182 +271,313 @@ def _run_idle_drift_check(ckpt_path: Path, device: torch.device, seconds: float 
     }
 
 
+def _macro_f1(preds: np.ndarray, targets: np.ndarray, num_classes: int) -> float:
+    f1s: list[float] = []
+    for c in range(num_classes):
+        tp = int(np.sum((preds == c) & (targets == c)))
+        fp = int(np.sum((preds == c) & (targets != c)))
+        fn = int(np.sum((preds != c) & (targets == c)))
+        if tp + fn == 0:
+            continue
+        f1s.append((2.0 * tp) / max(2.0 * tp + fp + fn, 1.0))
+    return float(np.mean(f1s)) if f1s else 0.0
+
+
+def _rollout_chunk_xfade(
+    vae: FactoredCausalVRMVAE,
+    dit: ActionChunkMeanFlowDiT,
+    sem_head: SemanticActingHead,
+    h_t_seq: torch.Tensor,
+    aud_seq: torch.Tensor | None,
+    uaud_seq: torch.Tensor | None,
+    z_mean: torch.Tensor,
+    z_std: torch.Tensor,
+    device: torch.device,
+    has_audio: bool = True,
+    cfg_sem: float = 1.65,
+    cfg_aud: float = 1.0,
+    noise_scale: float = 0.55,
+    exec_k: int = 4,
+    xfade_k: int = 2,
+    seed: int = 42,
+    force_act_idx: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+    """Semi-open-loop rollout matching live `FuyuForDuplexActing` (`K=4` + 2-tick cosine xfade)."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    n_ticks = int(h_t_seq.shape[0])
+    zm = z_mean.view(1, -1)
+    zs = z_std.view(1, -1)
+    z_hist = torch.zeros(1, dit.history_ticks, dit.latent_dim, device=device)
+    sem_hx = None
+    vae_hist = None
+    active_ch: torch.Tensor | None = None
+    prev_tail: torch.Tensor | None = None
+    cur = 0
+    xf_i = 0
+    mot_frames, face_frames, pred_acts = [], [], []
+
+    for tk in range(n_ticks):
+        ht = h_t_seq[tk : tk + 1]
+        sem_out = sem_head(ht, hx=sem_hx)
+        sem_hx = sem_out.hidden_state
+        p_act = int(sem_out.act_logits[0].argmax().item())
+        pred_acts.append(ACT_TAGS[p_act])
+        a_emb = (
+            sem_head.act_embedding_table[force_act_idx : force_act_idx + 1]
+            if force_act_idx is not None
+            else sem_out.act_embed
+        )
+        if active_ch is None or cur >= exec_k:
+            if active_ch is not None and xfade_k > 0 and cur < active_ch.shape[1]:
+                prev_tail = active_ch[:, cur : cur + xfade_k, :]
+                xf_i = 0
+            active_ch = dit.sample_chunk(
+                h_t=ht,
+                audio_latent_t=aud_seq[tk : tk + 1] if aud_seq is not None else None,
+                user_audio_latent_t=uaud_seq[tk : tk + 1] if uaud_seq is not None else None,
+                emotion_weights=sem_out.emotion_weights,
+                valence_arousal=sem_out.valence_arousal,
+                act_embed=a_emb,
+                z_history=z_hist,
+                steps=4,
+                cfg_sem=cfg_sem,
+                cfg_aud=cfg_aud if has_audio else 0.0,
+                noise_scale=noise_scale,
+                has_audio=has_audio,
+                generator=gen,
+            )
+            cur = 0
+        z_n = active_ch[:, cur, :]
+        cur += 1
+        if prev_tail is not None and xf_i < prev_tail.shape[1]:
+            w = 0.5 * (1.0 - math.cos(math.pi * (xf_i + 1) / (prev_tail.shape[1] + 1)))
+            z_n = (1.0 - w) * prev_tail[:, xf_i, :] + w * z_n
+            xf_i += 1
+            if xf_i >= prev_tail.shape[1]:
+                prev_tail = None
+        z_dec = z_n.float() * zs + zm
+        m4, f4, vae_hist = vae.decode_step(z_dec, vae_hist)
+        mot_frames.append(m4[0])
+        face_frames.append(f4[0])
+        z_hist = torch.cat((z_hist[:, 1:, :], z_n.unsqueeze(1)), dim=1)
+
+    return torch.cat(mot_frames, dim=0), torch.cat(face_frames, dim=0), pred_acts
+
+
+def _kinematic_canary_metrics(mot_seq: torch.Tensor, profile) -> dict[str, float]:
+    r6, hips_d, _ = unpack_motion_vector(mot_seq.float(), profile)
+    mats = rot6d_to_matrix(r6)
+    fk = forward_kinematics(mats, profile, hips_delta_pos=hips_d)
+    fk0 = forward_kinematics(mats, profile, hips_delta_pos=None)
+    i_hips = profile.bone_index("hips")
+    i_head = profile.bone_index("head")
+    i_spine = profile.bone_index("spine")
+    i_rh = profile.bone_index("rightHand")
+    i_lh = profile.bone_index("leftHand")
+    i_rsh = profile.bone_index("rightShoulder")
+    i_lsh = profile.bone_index("leftShoulder")
+
+    vel = (fk0[1:] - fk0[:-1]) * VRM_FRAME_RATE_HZ
+    hand_spd = 0.5 * (torch.linalg.norm(vel[:, i_rh], dim=-1) + torch.linalg.norm(vel[:, i_lh], dim=-1))
+    h_mat = mats[:, i_head].cpu().numpy()
+    s_mat = mats[:, i_spine].cpu().numpy()
+    head_pitch = np.degrees(np.arcsin(np.clip(-h_mat[:, 1, 2], -1.0, 1.0)))
+    head_yaw = np.degrees(np.arctan2(h_mat[:, 0, 2], h_mat[:, 2, 2]))
+    torso_pitch = np.degrees(np.arcsin(np.clip(-s_mat[:, 1, 2], -1.0, 1.0)))
+
+    rh_rel = fk0[:, i_rh] - fk0[:, i_hips]
+    lh_rel = fk0[:, i_lh] - fk0[:, i_hips]
+    head_pos = fk0[:, i_head]
+    hand_to_head_min = float(
+        min(
+            torch.linalg.norm(fk0[:, i_rh] - head_pos, dim=-1).min().item(),
+            torch.linalg.norm(fk0[:, i_lh] - head_pos, dim=-1).min().item(),
+        )
+    )
+    return {
+        "head_y_mean_m": round(float((fk[:, i_head, 1] - fk[:, i_hips, 1]).mean().item()), 4),
+        "hand_max_y_above_hips_m": round(float(max(rh_rel[:, 1].max().item(), lh_rel[:, 1].max().item())), 4),
+        "hand_x_osc_m": round(
+            float(max((rh_rel[:, 0].max() - rh_rel[:, 0].min()).item(), (lh_rel[:, 0].max() - lh_rel[:, 0].min()).item())),
+            4,
+        ),
+        "hand_z_max_m": round(float(max(rh_rel[:, 2].max().item(), lh_rel[:, 2].max().item())), 4),
+        "hand_span_max_m": round(float(torch.linalg.norm(fk0[:, i_rh] - fk0[:, i_lh], dim=-1).max().item()), 4),
+        "hand_to_head_min_m": round(hand_to_head_min, 4),
+        "shoulder_y_range_m": round(
+            float(
+                max(
+                    (fk0[:, i_rsh, 1].max() - fk0[:, i_rsh, 1].min()).item(),
+                    (fk0[:, i_lsh, 1].max() - fk0[:, i_lsh, 1].min()).item(),
+                )
+            ),
+            4,
+        ),
+        "head_pitch_range_deg": round(float(np.ptp(head_pitch)), 2),
+        "head_yaw_range_deg": round(float(np.ptp(head_yaw)), 2),
+        "torso_pitch_max_deg": round(float(np.max(np.abs(torso_pitch))), 2),
+        "mean_hand_speed_mps": round(float(hand_spd.mean().item()), 4),
+    }
+
+
 @torch.no_grad()
 def _run_semantic_canary_suite(
     vae: FactoredCausalVRMVAE,
     dit: ActionChunkMeanFlowDiT,
     sem_head: SemanticActingHead,
     mx_val_files: list[Path],
+    z_mean: torch.Tensor,
+    z_std: torch.Tensor,
     device: torch.device,
     out_dir: Path,
+    haru_canary_backend: str = "none",
 ) -> dict:
-    """7-scenario semantic canary suite evaluated on held-out captions & autoregressive rollouts."""
+    """Curated act-matched + real first-person EN/JA dialogue semantic canary suite."""
     profile = get_vrm_profile(vae.profile_name)
-    i_hips = profile.bone_index("hips")
-    i_head = profile.bone_index("head")
-    i_rh = profile.bone_index("rightHand")
-    i_lh = profile.bone_index("leftHand")
-    i_rsh = profile.bone_index("rightShoulder")
-    i_lsh = profile.bone_index("leftShoulder")
-
-    # Find real held-out caption_emb examples per canary scenario
-    scenario_keywords = {
-        "wave": ("wave", "waving"),
-        "shrug": ("shrug", "shrugging"),
-        "nod": ("nod", "nodding"),
-        "big_small": ("wide", "spread", "stretch", "open"),
-        "point_left_right": ("point", "pointing", "left", "right"),
-        "attentive_idle": ("stand still", "standing", "idle", "calm"),
-    }
+    target_acts = (
+        "wave",
+        "shrug",
+        "bow",
+        "nod_emphatic",
+        "shake_head_no",
+        "think_hand_chin",
+        "point_forward",
+        "open_palms_explain",
+        "listen_idle",
+    )
     found_embs: dict[str, tuple[str, torch.Tensor]] = {}
     for p in mx_val_files:
-        if len(found_embs) == len(scenario_keywords):
+        if len(found_embs) == len(target_acts):
             break
         with np.load(p, allow_pickle=False) as d:
-            if "caption_emb" not in d or "caption_text" not in d:
+            if "caption_emb" not in d or "act_idx" not in d:
                 continue
-            cap = str(d["caption_text"].item())
-            cap_l = cap.lower()
-            for sc, kws in scenario_keywords.items():
-                if sc in found_embs:
-                    continue
-                if any(k in cap_l for k in kws):
-                    emb = torch.from_numpy(np.asarray(d["caption_emb"], dtype=np.float32)).to(device)
-                    found_embs[sc] = (cap[:120], emb)
+            aid = int(np.asarray(d["act_idx"]).reshape(-1)[0])
+            tag = ACT_TAGS[aid] if 0 <= aid < len(ACT_TAGS) else ""
+            if tag in target_acts and tag not in found_embs:
+                cap = str(d["caption_text"].item())[:120] if "caption_text" in d else p.stem
+                emb = torch.from_numpy(np.asarray(d["caption_emb"], dtype=np.float32)).to(device)
+                found_embs[tag] = (cap, emb)
 
     canaries: dict[str, dict] = {}
     exported_previews: dict[str, dict] = {}
     rollout_ticks = 24  # 3.2 s per canary
 
     for sc, (cap_snippet, emb) in found_embs.items():
-        gen = torch.Generator(device=device).manual_seed(42)
-        h_t = emb.unsqueeze(0)  # (1, 2560)
-        z_hist = torch.zeros(1, dit.history_ticks, dit.latent_dim, device=device)
-        sem_hx = None
-        vae_hist = None
-        mot_frames = []
-        face_frames = []
-        for _ in range(rollout_ticks):
-            sem_out = sem_head(h_t, hx=sem_hx)
-            sem_hx = sem_out.hidden_state
-            chunk = dit.sample_chunk(
-                h_t=h_t,
-                audio_latent_t=None,
-                user_audio_latent_t=None,
-                emotion_weights=sem_out.emotion_weights,
-                valence_arousal=sem_out.valence_arousal,
-                act_embed=sem_out.act_embed,
-                z_history=z_hist,
-                steps=4,
-                cfg_sem=1.75,
-                cfg_aud=0.0,
-                noise_scale=0.55 if sc != "attentive_idle" else 0.15,
-                has_audio=False,
-                generator=gen,
-            )
-            z0 = chunk[:, 0, :]
-            m4, f4, vae_hist = vae.decode_step(z0, vae_hist)
-            mot_frames.append(m4[0])
-            face_frames.append(f4[0])
-            z_hist = torch.cat((z_hist[:, 1:, :], z0.unsqueeze(1)), dim=1)
-
-        mot_seq = torch.cat(mot_frames, dim=0)  # (96, 317)
-        face_seq = torch.cat(face_frames, dim=0)  # (96, 27)
-        r6, hips_d, _ = unpack_motion_vector(mot_seq, profile)
-        fk = forward_kinematics(rot6d_to_matrix(r6), profile, hips_delta_pos=hips_d)
-        vel = (fk[1:] - fk[:-1]) * VRM_FRAME_RATE_HZ
-        hand_spd = 0.5 * (
-            torch.linalg.norm(vel[:, i_rh], dim=-1) + torch.linalg.norm(vel[:, i_lh], dim=-1)
+        h_seq = emb.unsqueeze(0).expand(rollout_ticks, -1)
+        mot_seq, face_seq, pred_acts = _rollout_chunk_xfade(
+            vae,
+            dit,
+            sem_head,
+            h_seq,
+            None,
+            None,
+            z_mean,
+            z_std,
+            device=device,
+            has_audio=False,
+            cfg_sem=1.65,
+            cfg_aud=0.0,
+            noise_scale=0.50 if sc != "listen_idle" else 0.0,
+            seed=42,
         )
+        top_act = max(set(pred_acts), key=pred_acts.count) if pred_acts else "unknown"
         canaries[sc] = {
             "caption": cap_snippet,
-            "head_y_mean_m": round(float((fk[:, i_head, 1] - fk[:, i_hips, 1]).mean().item()), 4),
-            "hand_max_y_above_hips_m": round(
-                float(
-                    max(
-                        (fk[:, i_rh, 1] - fk[:, i_hips, 1]).max().item(),
-                        (fk[:, i_lh, 1] - fk[:, i_hips, 1]).max().item(),
-                    )
-                ),
-                4,
-            ),
-            "hand_span_max_m": round(
-                float(torch.linalg.norm(fk[:, i_rh] - fk[:, i_lh], dim=-1).max().item()), 4
-            ),
-            "shoulder_y_range_m": round(
-                float(
-                    max(
-                        (fk[:, i_rsh, 1].max() - fk[:, i_rsh, 1].min()).item(),
-                        (fk[:, i_lsh, 1].max() - fk[:, i_lsh, 1].min()).item(),
-                    )
-                ),
-                4,
-            ),
-            "mean_hand_speed_mps": round(float(hand_spd.mean().item()), 4),
+            "predicted_act_tag": top_act,
+            **_kinematic_canary_metrics(mot_seq, profile),
         }
-        if sc == "wave":
-            exported_previews["v2_canary_wave"] = export_motion_face_to_vrma(
-                mot_seq, face_seq, out_dir / "v2_canary_wave.vrma", profile_name=vae.profile_name
-            )
-        elif sc == "shrug":
-            exported_previews["v2_canary_shrug"] = export_motion_face_to_vrma(
-                mot_seq, face_seq, out_dir / "v2_canary_shrug.vrma", profile_name=vae.profile_name
+        if sc in ("wave", "shrug", "bow", "nod_emphatic"):
+            key = "v2_canary_nod" if sc == "nod_emphatic" else f"v2_canary_{sc}"
+            exported_previews[key] = export_motion_face_to_vrma(
+                mot_seq, face_seq, out_dir / f"{key}.vrma", profile_name=vae.profile_name
             )
 
-    # 7th scenario: barge-in hand speed drop (speaking noise -> interrupt_noise_scale_mult=0.35)
-    if "wave" in found_embs:
-        _, emb = found_embs["wave"]
-        gen = torch.Generator(device=device).manual_seed(99)
-        h_t = emb.unsqueeze(0)
-        z_hist = torch.zeros(1, dit.history_ticks, dit.latent_dim, device=device)
-        sem_hx = None
-        vae_hist = None
-        pre_frames, post_frames = [], []
-        for tk in range(24):
-            sem_out = sem_head(h_t, hx=sem_hx)
-            sem_hx = sem_out.hidden_state
-            ns = 0.65 if tk < 12 else 0.65 * 0.35
-            z_h = h_t if tk < 12 else torch.zeros_like(h_t)
-            chunk = dit.sample_chunk(
-                h_t=z_h,
-                audio_latent_t=None,
-                user_audio_latent_t=None,
-                emotion_weights=sem_out.emotion_weights,
-                valence_arousal=sem_out.valence_arousal,
-                act_embed=sem_out.act_embed,
-                z_history=z_hist,
-                steps=4,
-                cfg_sem=1.75 if tk < 12 else 0.5,
-                cfg_aud=0.0,
-                noise_scale=ns,
-                has_audio=False,
-                generator=gen,
-            )
-            z0 = chunk[:, 0, :]
-            m4, _, vae_hist = vae.decode_step(z0, vae_hist)
-            (pre_frames if tk < 12 else post_frames).append(m4[0])
-            z_hist = torch.cat((z_hist[:, 1:, :], z0.unsqueeze(1)), dim=1)
+    # Real first-person EN & JA dialogue prompt canaries through frozen Haru-4B
+    dialogue_canaries: dict[str, dict] = {}
+    if haru_canary_backend in ("torch", "mlx"):
+        from fuyu.modeling.haru_backbone import create_haru_feature_backbone
 
-        def _mean_hand_spd(frames: list[torch.Tensor]) -> float:
-            m = torch.cat(frames, dim=0)
-            r6, hd, _ = unpack_motion_vector(m, profile)
-            fk = forward_kinematics(rot6d_to_matrix(r6), profile, hips_delta_pos=hd)
-            v = (fk[1:] - fk[:-1]) * VRM_FRAME_RATE_HZ
-            return float(
-                (0.5 * (torch.linalg.norm(v[:, i_rh], dim=-1) + torch.linalg.norm(v[:, i_lh], dim=-1)))
-                .mean()
-                .item()
+        bb = create_haru_feature_backbone(backend=haru_canary_backend)
+        sil = torch.from_numpy(bb.get_scaled_silence_latent().astype(np.float32)).to(device)
+        sil_seq = sil.unsqueeze(0).expand(rollout_ticks, -1)
+        live_prompts = [
+            ("wave_en", "en", "Hi there! Nice to meet you! Wave hello!"),
+            ("wave_ja", "ja", "こんにちは！はじめまして！手を振りますね！"),
+            ("shrug_en", "en", "Honestly, I have no idea, maybe?"),
+            ("nod_en", "en", "Yes, absolutely! I totally agree with you!"),
+            ("shake_no_en", "en", "No, definitely not, I disagree completely."),
+            ("bow_ja", "ja", "ありがとうございます！よろしくお願いいたします。"),
+            ("think_en", "en", "Hmm, let me think about that carefully..."),
+            ("point_en", "en", "Look right over there in front of you!"),
+        ]
+        for cname, lg, text in live_prompts:
+            emb = torch.from_numpy(bb.extract_dialogue_hidden(text, lang=lg).astype(np.float32)).to(device)
+            h_seq = emb.unsqueeze(0).expand(rollout_ticks, -1)
+            mot_seq, face_seq, pred_acts = _rollout_chunk_xfade(
+                vae,
+                dit,
+                sem_head,
+                h_seq,
+                sil_seq,
+                sil_seq,
+                z_mean,
+                z_std,
+                device=device,
+                has_audio=True,
+                cfg_sem=1.65,
+                cfg_aud=0.8,
+                noise_scale=0.50,
+                seed=42,
             )
+            top_act = max(set(pred_acts), key=pred_acts.count) if pred_acts else "unknown"
+            dialogue_canaries[cname] = {
+                "lang": lg,
+                "prompt": text,
+                "h_norm": round(float(emb.norm().item()), 2),
+                "predicted_act_tag": top_act,
+                **_kinematic_canary_metrics(mot_seq, profile),
+            }
+            if cname == "wave_en" and "v2_canary_wave" not in exported_previews:
+                exported_previews["v2_canary_wave"] = export_motion_face_to_vrma(
+                    mot_seq, face_seq, out_dir / "v2_canary_wave.vrma", profile_name=vae.profile_name
+                )
+            elif cname == "bow_ja" and "v2_canary_bow" not in exported_previews:
+                exported_previews["v2_canary_bow"] = export_motion_face_to_vrma(
+                    mot_seq, face_seq, out_dir / "v2_canary_bow.vrma", profile_name=vae.profile_name
+                )
+        del bb
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        pre_s = _mean_hand_spd(pre_frames)
-        post_s = _mean_hand_spd(post_frames)
+    # Barge-in hand speed drop (speaking noise -> interrupt_noise_scale_mult=0.35 + zero semantic)
+    barge_key = "wave" if "wave" in found_embs else (next(iter(found_embs)) if found_embs else None)
+    if barge_key is not None:
+        _, emb = found_embs[barge_key]
+        h_pre = emb.unsqueeze(0).expand(12, -1)
+        h_post = torch.zeros_like(h_pre)
+        m_pre, _, _ = _rollout_chunk_xfade(
+            vae, dit, sem_head, h_pre, None, None, z_mean, z_std, device,
+            has_audio=False, cfg_sem=1.65, cfg_aud=0.0, noise_scale=0.60, seed=99,
+        )
+        m_post, _, _ = _rollout_chunk_xfade(
+            vae, dit, sem_head, h_post, None, None, z_mean, z_std, device,
+            has_audio=False, cfg_sem=0.5, cfg_aud=0.0, noise_scale=0.60 * 0.35, seed=100,
+            force_act_idx=ACT_TAG_TO_IDX["interrupt_yield"],
+        )
+        pre_s = _kinematic_canary_metrics(m_pre, profile)["mean_hand_speed_mps"]
+        post_s = _kinematic_canary_metrics(m_post, profile)["mean_hand_speed_mps"]
         canaries["barge_in"] = {
             "pre_hand_speed_mps": round(pre_s, 4),
             "post_hand_speed_mps": round(post_s, 4),
             "speed_drop_ratio": round(post_s / max(pre_s, 1e-6), 4),
         }
 
-    return {"scenarios": canaries, "exported_previews": exported_previews}
+    return {
+        "scenarios": canaries,
+        "dialogue_canaries": dialogue_canaries,
+        "exported_previews": exported_previews,
+    }
 
 
 @torch.no_grad()
@@ -443,9 +590,12 @@ def evaluate_v2_checkpoint(
     preview_dir: Path = Path("outputs"),
     device_str: str = "auto",
     seed: int = 42,
+    haru_canary_backend: str = "none",
 ) -> dict:
     device = select_device(device_str)
-    vae, dit, sem_head, ctr_head, _ = _load_v2_modules(ckpt_path, device=device)
+    vae, dit, sem_head, ctr_head, z_mean, z_std, _ = _load_v2_modules(ckpt_path, device=device)
+    zm = z_mean.view(1, 1, -1)
+    zs = z_std.view(1, 1, -1)
     profile = get_vrm_profile(vae.profile_name)
     k_hist = dit.history_ticks
     horizon = dit.chunk_horizon
@@ -458,7 +608,7 @@ def evaluate_v2_checkpoint(
     _, mx_val = split_source_files(motionx_dir, "motionx", val_ratio=0.15, seed=seed) if motionx_dir.exists() else ([], [])
     _, sm_val = split_source_files(seamless_dir, "seamless", val_ratio=0.15, seed=seed) if seamless_dir.exists() else ([], [])
 
-    # 1. BEAT2 unseen-speaker evaluation + exported preview
+    # 1. BEAT2 unseen-speaker evaluation + multi-tick chunk_xfade rollout + exported preview
     if beat_val:
         beat_loader = DataLoader(
             MultiSourceActingDataset(
@@ -474,9 +624,9 @@ def evaluate_v2_checkpoint(
             num_workers=2,
         )
         vae_m = evaluate_factored_vae(vae, beat_loader, device=device, max_batches=16)
-        gen_jerks, gt_jerks, bcs = [], [], []
+        gen_jerks, gt_jerks, gen_body_jerks, gen_hips_jerks, bcs = [], [], [], [], []
         gen_div_pts, gt_div_pts = [], []
-        emo_maes, act_correct, act_total = [], 0, 0
+        emo_maes, act_preds_l, act_tgts_l = [], [], []
         exported_beat_preview: dict | None = None
         i_rh = profile.bone_index("rightHand")
 
@@ -491,77 +641,91 @@ def evaluate_v2_checkpoint(
             tgt_emo = batch["emotion"].to(device)
             tgt_act = batch["act_idx"].to(device)
 
-            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
+            z_mu_raw, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
+            z_mu = (z_mu_raw - zm) / zs
             sem_out = sem_head(h_seq)
             emo_maes.append(float(torch.abs(sem_out.emotion_weights - tgt_emo).mean().item()))
-            act_correct += int((sem_out.act_logits.argmax(dim=-1) == tgt_act).sum().item())
-            act_total += int(tgt_act.numel())
+            act_preds_l.append(sem_out.act_logits.argmax(dim=-1).cpu().numpy().reshape(-1))
+            act_tgts_l.append(tgt_act.cpu().numpy().reshape(-1))
 
             z_hist = z_mu[:, :k_hist, :]
-            gt_chunk = z_mu[:, k_hist : k_hist + horizon, :]
-            z_gen = dit.sample_chunk(
-                h_t=h_seq[:, k_hist, :],
-                audio_latent_t=aud[:, k_hist, :],
-                user_audio_latent_t=uaud[:, k_hist, :],
-                emotion_weights=sem_out.emotion_weights[:, k_hist, :],
-                valence_arousal=sem_out.valence_arousal[:, k_hist, :],
-                act_embed=sem_out.act_embed[:, k_hist, :],
-                z_history=z_hist,
-                steps=4,
-                cfg_sem=1.75,
-                cfg_aud=1.25,
-                noise_scale=0.65,
-                has_audio=True,
-            )
-            gen_mot, _ = vae.decode(torch.cat((z_hist, z_gen), dim=1))
-            gt_mot, _ = vae.decode(torch.cat((z_hist, gt_chunk), dim=1))
+            # Multi-tick chunk_xfade rollout (K=4, xfade=2) matching live inference
+            roll_len = min(20, z_mu.shape[1] - k_hist)
+            zh_r = z_hist.clone()
+            gen_steps: list[torch.Tensor] = []
+            act_ch: torch.Tensor | None = None
+            p_tail: torch.Tensor | None = None
+            c_i = 0
+            xf_i = 0
+            for s_i in range(roll_len):
+                ti = k_hist + s_i
+                if act_ch is None or c_i >= 4:
+                    if act_ch is not None and c_i < act_ch.shape[1]:
+                        p_tail = act_ch[:, c_i : c_i + 2, :]
+                        xf_i = 0
+                    act_ch = dit.sample_chunk(
+                        h_t=h_seq[:, ti, :],
+                        audio_latent_t=aud[:, ti, :],
+                        user_audio_latent_t=uaud[:, ti, :],
+                        emotion_weights=sem_out.emotion_weights[:, ti, :],
+                        valence_arousal=sem_out.valence_arousal[:, ti, :],
+                        act_embed=sem_out.act_embed[:, ti, :],
+                        z_history=zh_r,
+                        steps=4,
+                        cfg_sem=1.65,
+                        cfg_aud=1.0,
+                        noise_scale=0.55,
+                        has_audio=True,
+                    )
+                    c_i = 0
+                zs_i = act_ch[:, c_i, :]
+                c_i += 1
+                if p_tail is not None and xf_i < p_tail.shape[1]:
+                    w = 0.5 * (1.0 - math.cos(math.pi * (xf_i + 1) / (p_tail.shape[1] + 1)))
+                    zs_i = (1.0 - w) * p_tail[:, xf_i, :] + w * zs_i
+                    xf_i += 1
+                gen_steps.append(zs_i)
+                zh_r = torch.cat((zh_r[:, 1:, :], zs_i.unsqueeze(1)), dim=1)
+
+            z_gen_raw = torch.stack(gen_steps, dim=1) * zs + zm
+            z_hist_raw = z_mu_raw[:, :k_hist, :]
+            z_gt_raw = z_mu_raw[:, k_hist : k_hist + roll_len, :]
+            gen_mot, gen_fac = vae.decode(torch.cat((z_hist_raw, z_gen_raw), dim=1))
+            gt_mot, _ = vae.decode(torch.cat((z_hist_raw, z_gt_raw), dim=1))
             off30 = k_hist * VRM_SUBFRAMES_PER_TICK
             gen_mot_s = gen_mot[:, off30:, :]
             gt_mot_s = gt_mot[:, off30:, :]
 
             if exported_beat_preview is None and preview_dir is not None:
-                # Roll out 48 ticks (6.4 s) for a rich BEAT2 generated preview
-                z_h = z_hist[:1].clone()
-                vh = None
-                mf_list, ff_list = [], []
-                for step_i in range(min(24, h_seq.shape[1] - k_hist)):
-                    ti = k_hist + step_i
-                    ch = dit.sample_chunk(
-                        h_t=h_seq[:1, ti, :],
-                        audio_latent_t=aud[:1, ti, :],
-                        user_audio_latent_t=uaud[:1, ti, :],
-                        emotion_weights=sem_out.emotion_weights[:1, ti, :],
-                        valence_arousal=sem_out.valence_arousal[:1, ti, :],
-                        act_embed=sem_out.act_embed[:1, ti, :],
-                        z_history=z_h,
-                        steps=4,
-                        cfg_sem=1.75,
-                        cfg_aud=1.25,
-                        noise_scale=0.65,
-                        has_audio=True,
-                    )
-                    m4, f4, vh = vae.decode_step(ch[:, 0, :], vh)
-                    mf_list.append(m4[0])
-                    ff_list.append(f4[0])
-                    z_h = torch.cat((z_h[:, 1:, :], ch[:, 0:1, :]), dim=1)
                 exported_beat_preview = export_motion_face_to_vrma(
-                    torch.cat(mf_list, dim=0),
-                    torch.cat(ff_list, dim=0),
+                    gen_mot_s[0],
+                    gen_fac[0, off30:, :],
                     preview_dir / "v2_beat2_gen.vrma",
                     profile_name=vae.profile_name,
                 )
 
             for tag, m_t in (("gen", gen_mot_s), ("gt", gt_mot_s)):
                 r6, hd, _ = unpack_motion_vector(m_t.float(), profile)
-                fk = forward_kinematics(rot6d_to_matrix(r6), profile, hips_delta_pos=hd)
+                mats = rot6d_to_matrix(r6)
+                fk = forward_kinematics(mats, profile, hips_delta_pos=hd)
                 vel = (fk[:, 1:] - fk[:, :-1]) * VRM_FRAME_RATE_HZ
                 acc = (vel[:, 1:] - vel[:, :-1]) * VRM_FRAME_RATE_HZ
                 jrk = (acc[:, 1:] - acc[:, :-1]) * VRM_FRAME_RATE_HZ
                 jv = float(torch.linalg.norm(jrk, dim=-1).mean().item())
                 if tag == "gen":
                     gen_jerks.append(jv)
+                    fk0 = forward_kinematics(mats, profile, hips_delta_pos=None)
+                    v0 = (fk0[:, 1:] - fk0[:, :-1]) * VRM_FRAME_RATE_HZ
+                    a0 = (v0[:, 1:] - v0[:, :-1]) * VRM_FRAME_RATE_HZ
+                    j0 = (a0[:, 1:] - a0[:, :-1]) * VRM_FRAME_RATE_HZ
+                    gen_body_jerks.append(float(torch.linalg.norm(j0, dim=-1).mean().item()))
+                    if hd is not None:
+                        vh = (hd[:, 1:] - hd[:, :-1]) * VRM_FRAME_RATE_HZ
+                        ah = (vh[:, 1:] - vh[:, :-1]) * VRM_FRAME_RATE_HZ
+                        jh = (ah[:, 1:] - ah[:, :-1]) * VRM_FRAME_RATE_HZ
+                        gen_hips_jerks.append(float(torch.linalg.norm(jh, dim=-1).mean().item()))
                     gen_div_pts.append(fk.mean(dim=1).cpu())
-                    bcs.append(_beat_consistency_score(fk[:, :, i_rh, :], aud[:, k_hist : k_hist + horizon, :]))
+                    bcs.append(_beat_consistency_score(fk[:, :, i_rh, :], aud[:, k_hist : k_hist + roll_len, :]))
                 else:
                     gt_jerks.append(jv)
                     gt_div_pts.append(fk.mean(dim=1).cpu())
@@ -575,16 +739,21 @@ def evaluate_v2_checkpoint(
             if g_flat.shape[0] >= 4
             else 1.0
         )
+        ap_all = np.concatenate(act_preds_l) if act_preds_l else np.zeros((1,), dtype=np.int64)
+        at_all = np.concatenate(act_tgts_l) if act_tgts_l else np.zeros((1,), dtype=np.int64)
         results["beat2"] = {
             "num_val_files": len(beat_val),
             **{f"vae_{k}": round(v, 4) for k, v in vae_m.items()},
             "gen_jerk_mps3": round(gj, 3),
+            "gen_body_only_jerk_mps3": round(float(np.mean(gen_body_jerks)) if gen_body_jerks else 0.0, 3),
+            "gen_hips_jerk_mps3": round(float(np.mean(gen_hips_jerks)) if gen_hips_jerks else 0.0, 3),
             "gt_jerk_mps3": round(tj, 3),
             "jerk_ratio_gen_over_gt": round(gj / max(tj, 1e-6), 4),
             "fk_diversity_ratio": round(fk_div_ratio, 4),
             "beat_consistency": round(float(np.mean(bcs)) if bcs else 0.0, 4),
             "emotion_mae": round(float(np.mean(emo_maes)) if emo_maes else 0.0, 4),
-            "act_accuracy": round(act_correct / max(act_total, 1), 4),
+            "act_accuracy": round(float(np.mean(ap_all == at_all)), 4),
+            "act_macro_f1": round(_macro_f1(ap_all, at_all, len(ACT_TAGS)), 4),
             "preview_vrma": exported_beat_preview,
         }
 
@@ -612,7 +781,8 @@ def evaluate_v2_checkpoint(
             fac = batch["face_30hz"].to(device)
             h_seq = batch["haru_hidden"].to(device)
             cap_e = batch["caption_emb"].to(device)
-            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
+            z_mu_raw, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
+            z_mu = (z_mu_raw - zm) / zs
             t0 = min(k_hist, max(0, z_mu.shape[1] - horizon))
             sem_out = sem_head(h_seq[:, : t0 + 1, :])
             z_gen = dit.sample_chunk(
@@ -624,7 +794,7 @@ def evaluate_v2_checkpoint(
                 act_embed=sem_out.act_embed[:, -1, :],
                 z_history=None,
                 steps=4,
-                cfg_sem=1.75,
+                cfg_sem=1.65,
                 cfg_aud=0.0,
                 noise_scale=0.50,
                 has_audio=False,
@@ -662,9 +832,11 @@ def evaluate_v2_checkpoint(
             **{f"vae_{k}": round(v, 4) for k, v in sm_vae.items()},
         }
 
-    # 4. 7-scenario semantic canary suite + 30 s silent idle drift check
-    if mx_val and preview_dir is not None:
-        results["canaries"] = _run_semantic_canary_suite(vae, dit, sem_head, mx_val, device, preview_dir)
+    # 4. Semantic canary suite (curated act-matched + optional real EN/JA Haru-4B dialogue) + 30 s idle drift
+    if (mx_val or haru_canary_backend in ("torch", "mlx")) and preview_dir is not None:
+        results["canaries"] = _run_semantic_canary_suite(
+            vae, dit, sem_head, mx_val, z_mean, z_std, device, preview_dir, haru_canary_backend=haru_canary_backend
+        )
     results["idle_30s_drift"] = _run_idle_drift_check(ckpt_path, device=device, seconds=30.0)
 
     if out_json is not None:
@@ -682,6 +854,7 @@ def main() -> None:
     parser.add_argument("--seamless-dir", type=Path, default=Path("data/seamless_vrm"))
     parser.add_argument("--out", type=Path, default=Path("outputs/v2_eval_metrics.json"))
     parser.add_argument("--preview-dir", type=Path, default=Path("outputs"))
+    parser.add_argument("--haru-canary-backend", type=str, default="none", choices=["none", "torch", "mlx"])
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
     evaluate_v2_checkpoint(
@@ -692,6 +865,7 @@ def main() -> None:
         out_json=args.out,
         preview_dir=args.preview_dir,
         device_str=args.device,
+        haru_canary_backend=args.haru_canary_backend,
     )
 
 

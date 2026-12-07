@@ -359,6 +359,38 @@ def train_motion_vae_v2(
             latest_path,
         )
 
+    # Compute exact per-channel latent (mean, std) on the best EMA checkpoint for normalized MeanFlow DiT training
+    if output_path.exists():
+        best_ckpt = torch.load(output_path, map_location=device, weights_only=True)
+        vae.load_state_dict(best_ckpt["factored_vae"])
+        vae.eval()
+        sum_z = torch.zeros((vae.total_latent_dim,), dtype=torch.float64, device=device)
+        sum_z2 = torch.zeros((vae.total_latent_dim,), dtype=torch.float64, device=device)
+        count_z = 0
+        with torch.no_grad():
+            for b_i, batch in enumerate(train_loader):
+                if b_i >= 40:
+                    break
+                mot = sanitize_motion_window(batch["motion_30hz"].to(device, non_blocking=True), vae.profile)
+                fac = batch["face_30hz"].to(device, non_blocking=True)
+                z_mu, _ = vae.encode(mot, fac)
+                zf = z_mu.float().reshape(-1, vae.total_latent_dim).double()
+                sum_z += zf.sum(dim=0)
+                sum_z2 += (zf * zf).sum(dim=0)
+                count_z += int(zf.shape[0])
+        if count_z > 0:
+            z_mean = (sum_z / count_z).float().cpu()
+            z_var = (sum_z2 / count_z - (sum_z / count_z).pow(2)).clamp(min=0.0)
+            z_std = torch.sqrt(z_var).float().clamp(min=0.15).cpu()
+            best_ckpt["latent_mean"] = z_mean
+            best_ckpt["latent_std"] = z_std
+            torch.save(best_ckpt, output_path)
+            print(
+                f"[VAE v2] Saved latent stats (n={count_z}): z_std min={z_std.min():.3f} "
+                f"mean={z_std.mean():.3f} max={z_std.max():.3f}",
+                flush=True,
+            )
+
     print(f"[VAE v2] Training complete -> {output_path} (best_score={best_score:.3f})", flush=True)
     return output_path
 

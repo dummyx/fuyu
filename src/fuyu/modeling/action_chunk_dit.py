@@ -25,24 +25,39 @@ from fuyu.modeling.motion_meanflow import SinusoidalTimeEmbedding
 
 
 class MotionStreamProjector(nn.Module):
-    """Native 4th-stream projector (`z_body_face 80-D -> Haru LM 2560-D`) with zero-init `fc2`.
+    """Native 4th-stream projector (`z_body_face -> Haru LM 2560-D`) with zero-init `fc2`,
+    learnable scalar `tanh(gate)`, and strict L2 norm cap (`<= max_output_norm`).
 
-    Matches `haru.models.haru.AudioProjector` (`fc1 -> RMSNorm -> fc2`), initialized so initial
-    output is identically zero and never perturbs pretrained `Haru-4B` at step 0.
+    Guarantees output is identically zero at step 0 and physically bounded at all steps so
+    the motion stream can never overwhelm `Haru-4B`'s token/audio embeddings.
     """
 
-    def __init__(self, latent_dim: int = 80, hidden_size: int = 2560, eps: float = 1e-6) -> None:
+    def __init__(
+        self,
+        latent_dim: int = 80,
+        hidden_size: int = 2560,
+        eps: float = 1e-6,
+        max_output_norm: float = 4.0,
+    ) -> None:
         super().__init__()
         self.latent_dim = latent_dim
         self.hidden_size = hidden_size
+        self.max_output_norm = float(max_output_norm)
         self.fc1 = nn.Linear(latent_dim, hidden_size)
         self.norm = nn.RMSNorm(hidden_size, eps=eps)
         self.fc2 = nn.Linear(hidden_size, hidden_size)
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
+        self.gate = nn.Parameter(torch.zeros(1))
 
     def forward(self, z_prev: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.norm(self.fc1(z_prev)))
+        raw = self.fc2(self.norm(self.fc1(z_prev)))
+        if self.max_output_norm > 0.0:
+            raw_f = raw.float()
+            nrm = torch.linalg.norm(raw_f, dim=-1, keepdim=True).clamp(min=1e-6)
+            scale = (self.max_output_norm / nrm).clamp(max=1.0)
+            raw = (raw_f * scale).to(raw.dtype)
+        return raw * torch.tanh(self.gate).to(raw.dtype)
 
 
 class MotionTextContrastiveHead(nn.Module):
@@ -208,9 +223,13 @@ class ActionChunkMeanFlowDiT(nn.Module):
         num_heads: int = 8,
         mlp_ratio: float = 4.0,
         time_embed_dim: int = 128,
-        drop_audio: float = 0.40,
-        drop_history: float = 0.50,
+        drop_audio: float = 0.35,
+        drop_history: float = 0.45,
         drop_semantic: float = 0.15,
+        cond_mode: str = "factored",
+        drop_h: float = 0.25,
+        drop_act: float = 0.15,
+        drop_emo: float = 0.15,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -225,15 +244,47 @@ class ActionChunkMeanFlowDiT(nn.Module):
         self.drop_audio = drop_audio
         self.drop_history = drop_history
         self.drop_semantic = drop_semantic
+        self.cond_mode = cond_mode
+        self.drop_h = drop_h
+        self.drop_act = drop_act
+        self.drop_emo = drop_emo
 
-        sem_in_dim = hidden_size + num_emotions + 2 + act_embed_dim
-        self.sem_enc = nn.Sequential(
-            nn.LayerNorm(sem_in_dim),
-            nn.Linear(sem_in_dim, d_model),
-            nn.SiLU(),
-            nn.Linear(d_model, d_model),
-        )
-        self.null_sem = nn.Parameter(torch.zeros(1, d_model))
+        if cond_mode == "factored":
+            # Separately LayerNorm-normalized conditioning pathways so 2560-D h_t (norm ~174)
+            # never drowns out act_embed (64-D) or emotion/VA (7-D)
+            self.h_enc = nn.Sequential(
+                nn.LayerNorm(hidden_size),
+                nn.Linear(hidden_size, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.null_h = nn.Parameter(torch.zeros(1, d_model))
+
+            self.act_enc = nn.Sequential(
+                nn.LayerNorm(act_embed_dim),
+                nn.Linear(act_embed_dim, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.null_act = nn.Parameter(torch.zeros(1, d_model))
+            self.act_scale = nn.Parameter(torch.tensor(1.5, dtype=torch.float32))
+
+            self.emo_enc = nn.Sequential(
+                nn.LayerNorm(num_emotions + 2),
+                nn.Linear(num_emotions + 2, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.null_emo = nn.Parameter(torch.zeros(1, d_model))
+        else:
+            sem_in_dim = hidden_size + num_emotions + 2 + act_embed_dim
+            self.sem_enc = nn.Sequential(
+                nn.LayerNorm(sem_in_dim),
+                nn.Linear(sem_in_dim, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.null_sem = nn.Parameter(torch.zeros(1, d_model))
 
         aud_in_dim = audio_latent_dim * 2
         self.aud_enc = nn.Sequential(
@@ -278,6 +329,7 @@ class ActionChunkMeanFlowDiT(nn.Module):
             "drop_audio": self.drop_audio,
             "drop_history": self.drop_history,
             "drop_semantic": self.drop_semantic,
+            "cond_mode": self.cond_mode,
         }
 
     def encode_conditions(
@@ -299,14 +351,33 @@ class ActionChunkMeanFlowDiT(nn.Module):
         device = h_t.device
         dtype = h_t.dtype
 
-        # 1. Semantic stream
-        sem_raw = torch.cat((h_t, emotion_weights, valence_arousal, act_embed), dim=-1)
-        c_sem = self.sem_enc(sem_raw)
-        if force_drop_semantic:
-            c_sem = self.null_sem.to(dtype).expand(bsz, -1)
-        elif self.training and self.drop_semantic > 0.0:
-            drop = torch.rand(bsz, 1, device=device) < self.drop_semantic
-            c_sem = torch.where(drop, self.null_sem.to(dtype).expand(bsz, -1), c_sem)
+        # 1. Semantic stream (factored separately-normalized pathways vs legacy concat)
+        if self.cond_mode == "factored":
+            c_h = self.h_enc(h_t)
+            c_act = self.act_enc(act_embed.to(dtype))
+            c_emo = self.emo_enc(torch.cat((emotion_weights, valence_arousal), dim=-1).to(dtype))
+            nh = self.null_h.to(dtype).expand(bsz, -1)
+            na = self.null_act.to(dtype).expand(bsz, -1)
+            ne = self.null_emo.to(dtype).expand(bsz, -1)
+            if force_drop_semantic:
+                c_h, c_act, c_emo = nh, na, ne
+            elif self.training:
+                joint_drop = torch.rand(bsz, 1, device=device) < 0.10
+                dh = joint_drop | (torch.rand(bsz, 1, device=device) < self.drop_h)
+                da = joint_drop | (torch.rand(bsz, 1, device=device) < self.drop_act)
+                de = joint_drop | (torch.rand(bsz, 1, device=device) < self.drop_emo)
+                c_h = torch.where(dh, nh, c_h)
+                c_act = torch.where(da, na, c_act)
+                c_emo = torch.where(de, ne, c_emo)
+            c_sem = c_h + self.act_scale.to(dtype) * c_act + c_emo
+        else:
+            sem_raw = torch.cat((h_t, emotion_weights, valence_arousal, act_embed), dim=-1)
+            c_sem = self.sem_enc(sem_raw)
+            if force_drop_semantic:
+                c_sem = self.null_sem.to(dtype).expand(bsz, -1)
+            elif self.training and self.drop_semantic > 0.0:
+                drop = torch.rand(bsz, 1, device=device) < self.drop_semantic
+                c_sem = torch.where(drop, self.null_sem.to(dtype).expand(bsz, -1), c_sem)
 
         # 2. Audio stream (always masked out when has_audio_mask is False)
         if audio_latent_t is None:

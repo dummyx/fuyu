@@ -13,11 +13,12 @@ import argparse
 import json
 import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+import torch
 from scipy.signal import resample_poly
 
 from fuyu.data.retarget_smplx_vrm import canonicalize_face_features, smplh_to_vrm
@@ -25,12 +26,15 @@ from fuyu.modeling.haru_backbone import (
     create_haru_feature_backbone,
     get_character_card_for_lang,
 )
+from fuyu.vrm.kinematics import forward_kinematics, rot6d_to_matrix, unpack_motion_vector
 from fuyu.vrm.spec import (
     ACT_TAG_TO_IDX,
+    ACT_TAGS,
     HARU_FRAME_SAMPLES,
     HARU_SAMPLE_RATE,
     VRM_FRAME_RATE_HZ,
     VRM_SUBFRAMES_PER_TICK,
+    get_vrm_profile,
 )
 
 
@@ -91,6 +95,139 @@ def _extract_transcript_text(json_path: Path, t0_sec: float, t1_sec: float) -> s
             if txt:
                 words.append(txt)
     return " ".join(words)[:400]
+
+
+def _count_sign_changes(vel: np.ndarray, deadband: float = 1.0) -> int:
+    s = np.where(np.abs(vel) > deadband, np.sign(vel), 0.0)
+    nz = s[s != 0.0]
+    if nz.size < 2:
+        return 0
+    return int(np.sum(nz[1:] != nz[:-1]))
+
+
+def infer_seamless_act_labels(
+    motion_30hz: np.ndarray | torch.Tensor,
+    tick_rms: np.ndarray | None,
+    emo_75: np.ndarray,
+    audio_latent: np.ndarray | None = None,
+    profile_name: str = "full_body_52",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Infer per-tick `(duplex_role, act_idx)` from adaptive speech energy + clean SMPL-H kinematics.
+
+    Uses `hips_delta_pos=None` FK so Seamless camera-space hips flicker never causes false triggers.
+    """
+    mot_t = torch.as_tensor(motion_30hz, dtype=torch.float32)
+    n_ticks = mot_t.shape[0] // VRM_SUBFRAMES_PER_TICK
+    if n_ticks <= 0:
+        return np.zeros((0,), dtype=np.int8), np.zeros((0,), dtype=np.int64)
+    mot_t = mot_t[: n_ticks * VRM_SUBFRAMES_PER_TICK]
+
+    # Adaptive speaking detection (quiet headset mics often sit around 0.003–0.010 RMS)
+    if tick_rms is not None and tick_rms.size >= n_ticks:
+        rms = np.asarray(tick_rms[:n_ticks], dtype=np.float32)
+        p85 = float(np.percentile(rms, 85)) if rms.size else 0.0
+        thr = float(np.clip(0.30 * p85, 0.0025, 0.015))
+        is_speaking = rms > thr
+    elif audio_latent is not None and audio_latent.shape[0] >= n_ticks:
+        al = np.asarray(audio_latent[:n_ticks], dtype=np.float32)
+        # Distance from quietest 15% frames approximates speaking energy when wav isn't cached
+        base = np.median(al[np.argsort(np.linalg.norm(al, axis=-1))[: max(1, n_ticks // 6)]], axis=0)
+        dist = np.linalg.norm(al - base[None, :], axis=-1)
+        thr = max(0.8, float(np.percentile(dist, 55)))
+        is_speaking = dist > thr
+    else:
+        is_speaking = np.zeros((n_ticks,), dtype=bool)
+
+    profile = get_vrm_profile(profile_name)
+    r6, _, _ = unpack_motion_vector(mot_t, profile)
+    mats = rot6d_to_matrix(r6)  # (T30, J, 3, 3)
+    fk = forward_kinematics(mats, profile, hips_delta_pos=None).numpy()
+
+    i_head = profile.bone_index("head")
+    i_lh = profile.bone_index("leftHand")
+    i_rh = profile.bone_index("rightHand")
+
+    # Head Euler angles (pitch, yaw, roll in degrees) from rotation matrix (YXZ-like small-angle safe)
+    h_mat = mats[:, i_head].numpy()
+    head_pitch = np.degrees(np.arcsin(np.clip(-h_mat[:, 1, 2], -1.0, 1.0)))
+    head_yaw = np.degrees(np.arctan2(h_mat[:, 0, 2], h_mat[:, 2, 2]))
+    head_roll = np.degrees(np.arctan2(h_mat[:, 1, 0], h_mat[:, 1, 1]))
+    # Pool to 7.5 Hz ticks
+    hp_75 = head_pitch.reshape(n_ticks, VRM_SUBFRAMES_PER_TICK).mean(axis=1)
+    hy_75 = head_yaw.reshape(n_ticks, VRM_SUBFRAMES_PER_TICK).mean(axis=1)
+    hr_75 = head_roll.reshape(n_ticks, VRM_SUBFRAMES_PER_TICK).mean(axis=1)
+
+    vel = np.diff(fk, axis=0, prepend=fk[:1]) * VRM_FRAME_RATE_HZ
+    w_spd_30 = 0.5 * (
+        np.linalg.norm(vel[:, i_lh], axis=-1) + np.linalg.norm(vel[:, i_rh], axis=-1)
+    )
+    w_spd_75 = w_spd_30.reshape(n_ticks, VRM_SUBFRAMES_PER_TICK).mean(axis=1)
+    span_75 = np.linalg.norm(fk[:, i_rh] - fk[:, i_lh], axis=-1).reshape(
+        n_ticks, VRM_SUBFRAMES_PER_TICK
+    ).mean(axis=1)
+
+    duplex_role = np.where(is_speaking, 0, 1).astype(np.int8)
+    act_idx = np.full((n_ticks,), ACT_TAG_TO_IDX["listen_idle"], dtype=np.int64)
+    win = 4  # ±4 ticks = 9 ticks (~1.2 s)
+
+    for t in range(n_ticks):
+        lo = max(0, t - win)
+        hi = min(n_ticks, t + win + 1)
+        sur = float(emo_75[t, 4]) if (emo_75.shape[0] > t and emo_75.shape[1] >= 5) else 0.0
+        p_seg = hp_75[lo:hi]
+        y_seg = hy_75[lo:hi]
+        p_rng = float(np.ptp(p_seg)) if p_seg.size >= 3 else 0.0
+        y_rng = float(np.ptp(y_seg)) if y_seg.size >= 3 else 0.0
+        p_chg = _count_sign_changes(np.diff(p_seg), deadband=1.2) if p_seg.size >= 4 else 0
+        y_chg = _count_sign_changes(np.diff(y_seg), deadband=1.5) if y_seg.size >= 4 else 0
+        roll_abs = float(np.mean(np.abs(hr_75[lo:hi])))
+        spd = float(w_spd_75[t])
+        spn = float(span_75[t])
+        spk = bool(is_speaking[t])
+
+        if sur > 0.45:
+            act_idx[t] = ACT_TAG_TO_IDX["react_surprised"]
+        elif y_rng > 14.0 and y_chg >= 2:
+            act_idx[t] = ACT_TAG_TO_IDX["shake_head_no"]
+        elif p_rng > 10.0 and p_chg >= 2:
+            act_idx[t] = ACT_TAG_TO_IDX["nod_emphatic" if spk else "nod_backchannel"]
+        elif roll_abs > 11.0:
+            act_idx[t] = ACT_TAG_TO_IDX["head_tilt_curious"]
+        elif spk and spn > 0.50 and spd > 0.28:
+            act_idx[t] = ACT_TAG_TO_IDX["open_palms_explain"]
+        elif spk and spd > 0.45:
+            act_idx[t] = ACT_TAG_TO_IDX["beat_emphatic"]
+        elif spk:
+            act_idx[t] = ACT_TAG_TO_IDX["beat_subtle"]
+        else:
+            act_idx[t] = ACT_TAG_TO_IDX["listen_idle"]
+
+    return duplex_role, act_idx
+
+
+def relabel_seamless_dir(out_dir: Path) -> dict[str, int]:
+    """Relabel `act_idx` & `duplex_role` across cached Seamless `.npz` files using kinematics + audio."""
+    files = sorted(out_dir.glob("*.npz"))
+    hist: Counter[str] = Counter()
+    updated = 0
+    for p in files:
+        with np.load(p, allow_pickle=False) as d:
+            payload = {k: d[k] for k in d.files}
+        mot = payload["motion_30hz"]
+        emo = payload.get("emotion", np.zeros((mot.shape[0] // VRM_SUBFRAMES_PER_TICK, 5), dtype=np.float32))
+        aud = payload.get("audio_latent")
+        role, act = infer_seamless_act_labels(mot, tick_rms=None, emo_75=emo, audio_latent=aud)
+        u, c = np.unique(act, return_counts=True)
+        for ui, ci in zip(u, c, strict=True):
+            hist[ACT_TAGS[int(ui)]] += int(ci)
+        payload["duplex_role"] = role
+        payload["act_idx"] = act
+        tmp_path = p.with_name(f".{p.stem}.relabel.tmp.npz")
+        np.savez_compressed(tmp_path, **payload)
+        os.replace(tmp_path, p)
+        updated += 1
+    print(f"[Seamless relabel] updated={updated} | breakdown={dict(hist.most_common())}", flush=True)
+    return dict(hist)
 
 
 def _find_valid_spans(valid_mask: np.ndarray, min_frames: int = 90) -> list[tuple[int, int]]:
@@ -372,16 +509,14 @@ def prepare_seamless(
                         1.0,
                     )
 
-                # Per-tick real speech energy distinguishes genuine actor speaking vs listening!
+                # Per-tick adaptive speech energy + clean SMPL-H kinematics for realistic communicative acts
                 tick_rms = np.sqrt(
                     np.mean(a_self[: eff_ticks * HARU_FRAME_SAMPLES].reshape(eff_ticks, -1) ** 2, axis=1)
                     + 1e-12
                 )
-                is_speaking = tick_rms > 0.012
-                duplex_role = np.where(is_speaking, 0, 1).astype(np.int8)
-                act_idx = np.where(
-                    is_speaking, ACT_TAG_TO_IDX["beat_subtle"], ACT_TAG_TO_IDX["listen_idle"]
-                ).astype(np.int64)
+                duplex_role, act_idx = infer_seamless_act_labels(
+                    motion_30hz, tick_rms=tick_rms, emo_75=emo_75, audio_latent=m_lat
+                )
 
                 t0_s = sl.start / VRM_FRAME_RATE_HZ
                 t1_s = (sl.start + eff_f30) / VRM_FRAME_RATE_HZ
@@ -447,7 +582,16 @@ def main() -> None:
         help="Optional shard indices (e.g. 0 1 2 3) to download from facebook/seamless-interaction before prepping.",
     )
     parser.add_argument("--split", type=str, default="improvised/dev/0000")
+    parser.add_argument(
+        "--relabel-dir",
+        type=Path,
+        default=None,
+        help="Relabel act_idx & duplex_role across cached seamless_vrm .npz files and exit.",
+    )
     args = parser.parse_args()
+    if args.relabel_dir is not None:
+        relabel_seamless_dir(args.relabel_dir)
+        return
     if args.download_shards:
         download_seamless_shards(args.raw_dir, args.download_shards, split=args.split)
     prepare_seamless(

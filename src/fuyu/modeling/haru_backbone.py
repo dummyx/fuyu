@@ -286,20 +286,35 @@ class HaruMLXBackbone(HaruBackboneBase):
         self.hidden_size = int(self.mlx_model.config.lm["hidden_size"])
         self.audio_latent_dim = int(self.mlx_model.config.latent_dim)
 
-        # Optional native 4th stream projector (`z_body_face 80-D -> 2560-D`) loaded into MLX arrays
+        # Optional native 4th stream projector (`z_body_face -> 2560-D`) loaded into MLX arrays
         self._motion_proj_mlx: dict[str, Any] | None = None
         if motion_proj_path is not None and Path(motion_proj_path).is_file():
             mp_ckpt = torch.load(motion_proj_path, map_location="cpu", weights_only=True)
             sd = mp_ckpt.get("motion_proj", mp_ckpt)
             dt = self.mlx_model.dtype
+            gate_val = (
+                float(torch.tanh(sd["gate"].float()).item())
+                if "gate" in sd
+                else 1.0
+            )
             self._motion_proj_mlx = {
                 "fc1_w": mx.array(sd["fc1.weight"].float().numpy()).astype(dt),
                 "fc1_b": mx.array(sd["fc1.bias"].float().numpy()).astype(dt),
                 "norm_w": mx.array(sd["norm.weight"].float().numpy()).astype(dt),
                 "fc2_w": mx.array(sd["fc2.weight"].float().numpy()).astype(dt),
                 "fc2_b": mx.array(sd["fc2.bias"].float().numpy()).astype(dt),
+                "gate_tanh": gate_val,
+                "max_output_norm": float(mp_ckpt.get("max_output_norm", 4.0)),
             }
-            mx.eval(*self._motion_proj_mlx.values())
+            mx.eval(
+                self._motion_proj_mlx["fc1_w"],
+                self._motion_proj_mlx["fc1_b"],
+                self._motion_proj_mlx["norm_w"],
+                self._motion_proj_mlx["fc2_w"],
+                self._motion_proj_mlx["fc2_b"],
+            )
+        self._dialogue_emb_cache: dict[tuple[str, str], np.ndarray] = {}
+        self._scaled_silence_np: np.ndarray | None = None
 
         self.reference_pcm: np.ndarray | None = None
         if reference_audio_path is not None and Path(reference_audio_path).exists():
@@ -312,11 +327,21 @@ class HaruMLXBackbone(HaruBackboneBase):
             return None
         mx = self._mx
         mp = self._motion_proj_mlx
+        gate_t = float(mp.get("gate_tanh", 1.0))
+        if abs(gate_t) < 1e-7:
+            return None
         x = mx.array(z_prev_np.reshape(1, 1, -1), dtype=mp["fc1_w"].dtype)
         h = x @ mp["fc1_w"].T + mp["fc1_b"]
         rms = mx.sqrt(mx.mean(h.astype(mx.float32) ** 2, axis=-1, keepdims=True) + 1e-6)
         h = (h.astype(mx.float32) / rms).astype(h.dtype) * mp["norm_w"]
-        return h @ mp["fc2_w"].T + mp["fc2_b"]
+        raw = h @ mp["fc2_w"].T + mp["fc2_b"]
+        max_n = float(mp.get("max_output_norm", 4.0))
+        if max_n > 0.0:
+            raw_f = raw.astype(mx.float32)
+            nrm = mx.sqrt(mx.sum(raw_f * raw_f, axis=-1, keepdims=True) + 1e-12)
+            scale = mx.minimum(mx.array(1.0, dtype=mx.float32), mx.array(max_n, dtype=mx.float32) / nrm)
+            raw = (raw_f * scale).astype(raw.dtype)
+        return raw * mx.array(gate_t, dtype=raw.dtype)
 
     @property
     def tokenizer(self) -> Any:
@@ -472,6 +497,70 @@ class HaruMLXBackbone(HaruBackboneBase):
             ),
             next_state,
         )
+
+    def get_scaled_silence_latent(self) -> np.ndarray:
+        """Return `(64,) fp16` scaled silence audio latent matching live `Haru-4B`."""
+        if self._scaled_silence_np is not None:
+            return self._scaled_silence_np
+        mx = self._mx
+        from haru_mlx.prompt import silence_latent
+
+        sil = self.mlx_model.scale_latents(silence_latent(self.mlx_model.codec))
+        mx.eval(sil)
+        self._scaled_silence_np = np.array(sil, dtype=np.float16).reshape(-1)
+        return self._scaled_silence_np
+
+    def extract_dialogue_hidden(
+        self,
+        text: str,
+        lang: str = "en",
+        max_tokens: int = 96,
+    ) -> np.ndarray:
+        """Extract `Haru-4B` duplex-manifold hidden state (`~174` norm) for a first-person utterance."""
+        clean = (text or "").strip() or "Standing calmly and listening."
+        cache_key = (lang.lower(), clean)
+        if cache_key in self._dialogue_emb_cache:
+            return self._dialogue_emb_cache[cache_key]
+
+        mx = self._mx
+        from haru_mlx.prompt import build_prompt, silence_latent
+
+        model = self.mlx_model
+        cfg = model.config
+        card = get_character_card_for_lang(lang)
+        cache = model.new_cache()
+        prompt = build_prompt(
+            cfg,
+            model.codec,
+            model.tokenizer,
+            system_prompt=card,
+            reference=None,
+            speak_first=True,
+            key=mx.random.key(0),
+        )
+        p_emb = model.embed(
+            prompt.tokens[None],
+            prompt.model_latents[None],
+            prompt.user_latents[None],
+            prompt.model_mask[None],
+            prompt.user_mask[None],
+        )
+        _ = model(p_emb, cache)
+
+        ids = model.tokenizer.encode(clean, add_special_tokens=False).ids[:max_tokens]
+        if not ids:
+            ids = [cfg.pad_token_id]
+        n_tok = len(ids)
+        toks = mx.array([ids], dtype=mx.int32)
+        sil = mx.broadcast_to(silence_latent(model.codec)[None, None, :], (1, n_tok, self.audio_latent_dim))
+        emb = model.embed(toks, sil, sil)
+        h_seq = model(emb, cache)[0]
+        tail = h_seq[-min(4, n_tok) :].astype(mx.float32).mean(axis=0).astype(mx.float16)
+        mx.eval(tail)
+        out = np.array(tail, dtype=np.float16)
+        if len(self._dialogue_emb_cache) < 8192:
+            self._dialogue_emb_cache[cache_key] = out
+        return out
 
     def extract_text_embedding(self, text: str, max_tokens: int = 128) -> np.ndarray:
         """Fast single-pass frozen `Haru-4B` LM hidden state for a text caption (no audio codec).
@@ -667,6 +756,10 @@ class Haru4BBackbone(HaruBackboneBase):
             for p in self.model.parameters():
                 p.requires_grad = False
             self.model.eval()
+        self._dialogue_emb_cache: dict[tuple[str, str], np.ndarray] = {}
+        self._prompt_emb_cache: dict[str, torch.Tensor] = {}
+        self._scaled_silence_np: np.ndarray | None = None
+        self._raw_silence_t: torch.Tensor | None = None
 
     @property
     def tokenizer(self) -> Any:
@@ -675,6 +768,77 @@ class Haru4BBackbone(HaruBackboneBase):
     @property
     def pad_token_id(self) -> int:
         return int(self.model.config.pad_token_id)
+
+    @torch.no_grad()
+    def get_scaled_silence_latent(self) -> np.ndarray:
+        """Return `(64,) fp16` scaled silence audio latent matching live `Haru-4B`."""
+        if self._scaled_silence_np is not None:
+            return self._scaled_silence_np
+        from haru.prompt import silence_latent
+
+        sil_raw = silence_latent(self.model.codec).to(self.model.device)
+        self._raw_silence_t = sil_raw
+        sil_scaled = self.model.scale_latents(sil_raw.unsqueeze(0))[0]
+        self._scaled_silence_np = sil_scaled.float().cpu().numpy().astype(np.float16).reshape(-1)
+        return self._scaled_silence_np
+
+    @torch.no_grad()
+    def extract_dialogue_hidden(
+        self,
+        text: str,
+        lang: str = "en",
+        max_tokens: int = 96,
+    ) -> np.ndarray:
+        """PyTorch CUDA mirror of `HaruMLXBackbone.extract_dialogue_hidden` (`~174`-norm duplex `h_t`)."""
+        clean = (text or "").strip() or "Standing calmly and listening."
+        lang_k = lang.lower()
+        cache_key = (lang_k, clean)
+        if cache_key in self._dialogue_emb_cache:
+            return self._dialogue_emb_cache[cache_key]
+
+        from haru.prompt import build_prompt, silence_latent
+
+        model = self.model
+        cfg = model.config
+        dev = model.device
+        if self._raw_silence_t is None:
+            self._raw_silence_t = silence_latent(model.codec).to(dev)
+        sil_1 = self._raw_silence_t
+
+        if lang_k not in self._prompt_emb_cache:
+            card = get_character_card_for_lang(lang_k)
+            prompt = build_prompt(
+                cfg,
+                model.codec,
+                model.tokenizer,
+                system_prompt=card,
+                reference=None,
+                speak_first=True,
+            )
+            p_emb = model.embed(
+                prompt.tokens[None],
+                prompt.model_latents[None],
+                prompt.user_latents[None],
+                prompt.model_mask[None],
+                prompt.user_mask[None],
+            )
+            self._prompt_emb_cache[lang_k] = p_emb.detach()
+
+        p_emb = self._prompt_emb_cache[lang_k]
+        ids = model.tokenizer.encode(clean, add_special_tokens=False).ids[:max_tokens]
+        if not ids:
+            ids = [self.pad_token_id]
+        n_tok = len(ids)
+        toks = torch.tensor([ids], device=dev, dtype=torch.long)
+        sil_seq = sil_1.view(1, 1, -1).expand(1, n_tok, -1)
+        t_emb = model.embed(toks, sil_seq, sil_seq)
+        full_emb = torch.cat((p_emb, t_emb), dim=1)
+        h_all = model.lm(inputs_embeds=full_emb, use_cache=False).last_hidden_state[0]
+        tail = h_all[-min(4, n_tok) :].float().mean(dim=0)
+        out = tail.cpu().numpy().astype(np.float16)
+        if len(self._dialogue_emb_cache) < 8192:
+            self._dialogue_emb_cache[cache_key] = out
+        return out
 
     @torch.no_grad()
     def extract_text_embedding(self, text: str, max_tokens: int = 128) -> np.ndarray:

@@ -77,8 +77,10 @@ export class VRMAvatarController {
   private vrmaSpeed = 1.0;
 
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpFootPos = new THREE.Vector3();
   private readonly hipsBasePos = new THREE.Vector3(0, CANONICAL_HIPS_Y, 0);
-  private pinnedHipsXZ: THREE.Vector2 | null = null;
+  private restFootMinY = 0;
+  private smoothedFloorOffsetY = 0;
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -170,6 +172,9 @@ export class VRMAvatarController {
 
     this.vrm = vrm;
     this.scene.add(vrm.scene);
+    vrm.scene.updateMatrixWorld(true);
+    this.restFootMinY = this.measureMinFootWorldY(vrm);
+    this.smoothedFloorOffsetY = 0;
     this.syncSkeletonVisibility();
 
     // Auto-bind previously loaded .vrma animation onto the newly dropped avatar
@@ -254,7 +259,7 @@ export class VRMAvatarController {
   resetPose(): void {
     this.subframeQueue = [];
     this.activeSubframe = null;
-    this.pinnedHipsXZ = null;
+    this.smoothedFloorOffsetY = 0;
     this.skeletonRig.resetPose();
     if (!this.vrm) return;
     this.mixer?.stopAllAction();
@@ -323,6 +328,21 @@ export class VRMAvatarController {
     this.vrm?.update(deltaTime);
   }
 
+  private measureMinFootWorldY(vrm: VRM): number {
+    const footBones: VRMHumanBoneName[] = ["leftFoot", "rightFoot", "leftToes", "rightToes"];
+    let minY = Infinity;
+    for (const b of footBones) {
+      const node =
+        vrm.humanoid?.getNormalizedBoneNode(b) ?? vrm.humanoid?.getRawBoneNode(b);
+      if (!node) continue;
+      node.getWorldPosition(this.tmpFootPos);
+      if (Number.isFinite(this.tmpFootPos.y) && this.tmpFootPos.y < minY) {
+        minY = this.tmpFootPos.y;
+      }
+    }
+    return Number.isFinite(minY) ? minY : 0;
+  }
+
   private applySubframeToVRM(sf: VRMSubframe, slerpAlpha: number): void {
     if (!this.vrm) return;
     // VRMUtils.rotateVRM0 rotates scene.y by PI while normalized bone space stays in VRM 0.x (-Z).
@@ -342,26 +362,33 @@ export class VRMAvatarController {
       const hips = this.vrm.humanoid.getNormalizedBoneNode("hips");
       if (hips && sf.hips_position) {
         const hipsScale = this.hipsBasePos.y > 0.05 ? this.hipsBasePos.y / CANONICAL_HIPS_Y : 1.0;
-        let hx = this.hipsBasePos.x + sf.hips_position[0] * xzSign * hipsScale;
+        const maxXZ = 0.1 * hipsScale;
+        const dx = THREE.MathUtils.clamp(sf.hips_position[0] * xzSign * hipsScale, -maxXZ, maxXZ);
+        const dz = THREE.MathUtils.clamp(sf.hips_position[2] * xzSign * hipsScale, -maxXZ, maxXZ);
+        let hx = this.hipsBasePos.x + dx;
         const hy = this.hipsBasePos.y + sf.hips_position[1] * hipsScale;
-        let hz = this.hipsBasePos.z + sf.hips_position[2] * xzSign * hipsScale;
+        let hz = this.hipsBasePos.z + dz;
 
-        // Lightweight horizontal slip damping when full_body_52 foot contacts are planted
-        if (sf.foot_contact && (sf.foot_contact[0] || sf.foot_contact[1])) {
-          if (!this.pinnedHipsXZ) {
-            this.pinnedHipsXZ = new THREE.Vector2(hx, hz);
-          } else {
-            hx = THREE.MathUtils.lerp(hx, this.pinnedHipsXZ.x, 0.35);
-            hz = THREE.MathUtils.lerp(hz, this.pinnedHipsXZ.y, 0.35);
-            this.pinnedHipsXZ.set(
-              THREE.MathUtils.lerp(this.pinnedHipsXZ.x, hx, 0.15),
-              THREE.MathUtils.lerp(this.pinnedHipsXZ.y, hz, 0.15)
-            );
-          }
-        } else {
-          this.pinnedHipsXZ = null;
+        // Home-anchored horizontal grounding when both feet are planted (no ratcheting drift)
+        if (sf.foot_contact && sf.foot_contact[0] && sf.foot_contact[1]) {
+          hx = THREE.MathUtils.lerp(hx, this.hipsBasePos.x, 0.28);
+          hz = THREE.MathUtils.lerp(hz, this.hipsBasePos.z, 0.28);
         }
-        hips.position.set(hx, hy, hz);
+
+        hips.position.set(hx, hy + this.smoothedFloorOffsetY, hz);
+
+        // True world-space floor grounding for full_body_52 so lowest foot stays cleanly on y = restFootMinY
+        if (sf.foot_contact) {
+          this.vrm.scene.updateMatrixWorld(true);
+          const curMinFootY = this.measureMinFootWorldY(this.vrm);
+          const errY = THREE.MathUtils.clamp(this.restFootMinY - curMinFootY, -0.18, 0.18);
+          this.smoothedFloorOffsetY = THREE.MathUtils.lerp(
+            this.smoothedFloorOffsetY,
+            THREE.MathUtils.clamp(this.smoothedFloorOffsetY + errY, -0.22, 0.22),
+            0.35
+          );
+          hips.position.y = hy + this.smoothedFloorOffsetY;
+        }
       }
     }
 
