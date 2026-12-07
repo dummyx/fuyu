@@ -446,7 +446,7 @@ def main() -> None:
         default=None,
         help="Optional shard indices (e.g. 0 1 2 3) to download from facebook/seamless-interaction before prepping.",
     )
-    parser.add_argument("--split", type=str, default="improvised/dev")
+    parser.add_argument("--split", type=str, default="improvised/dev/0000")
     args = parser.parse_args()
     if args.download_shards:
         download_seamless_shards(args.raw_dir, args.download_shards, split=args.split)

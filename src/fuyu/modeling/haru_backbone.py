@@ -696,13 +696,14 @@ class Haru4BBackbone(HaruBackboneBase):
         audio_24k: np.ndarray,
         role: str = "model",
         system_prompt: str = DEFAULT_CHARACTER_CARD,
-        chunk_size: int = 512,
+        chunk_size: int = 256,
         text_tokens: np.ndarray | None = None,
         user_audio_24k: np.ndarray | None = None,
         shift_causal: bool = True,
         return_user_latent: bool = False,
     ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
         """PyTorch CUDA mirror of `HaruMLXBackbone.extract_sequence_features` (scaled latents)."""
+        from haru.models.vibevoice_codec import CodecStream
         from haru.prompt import build_prompt, silence_latent
 
         model = self.model
@@ -718,8 +719,19 @@ class Haru4BBackbone(HaruBackboneBase):
             return empty_h, empty_a
         pcm = pcm[: num_ticks * HARU_FRAME_SAMPLES]
 
-        mean_lat = model.codec.encode(torch.from_numpy(pcm))
-        raw_latents = mean_lat[0, :num_ticks, :].float()  # (T_7.5, 64)
+        def _encode_chunked(wav_np: np.ndarray, codec_chunk_frames: int = 128) -> torch.Tensor:
+            stream = CodecStream(model.codec, batch=1)
+            parts: list[torch.Tensor] = []
+            for s in range(0, num_ticks, codec_chunk_frames):
+                e = min(num_ticks, s + codec_chunk_frames)
+                seg = torch.from_numpy(
+                    wav_np[s * HARU_FRAME_SAMPLES : e * HARU_FRAME_SAMPLES]
+                ).unsqueeze(0)
+                parts.append(stream.encode(seg)[0].float())
+            del stream
+            return torch.cat(parts, dim=0)
+
+        raw_latents = _encode_chunked(pcm)  # (T_7.5, 64)
 
         sil_1 = silence_latent(model.codec).to(dev)
         sil = sil_1.unsqueeze(0).expand(num_ticks, self.audio_latent_dim)
@@ -730,9 +742,8 @@ class Haru4BBackbone(HaruBackboneBase):
                 u_pcm = np.pad(u_pcm, (0, need - u_pcm.shape[0]))
             else:
                 u_pcm = u_pcm[:need]
-            u_mean = model.codec.encode(torch.from_numpy(u_pcm))
             model_lat = raw_latents
-            user_lat = u_mean[0, :num_ticks, :].float()
+            user_lat = _encode_chunked(u_pcm)
         elif role == "model":
             model_lat = raw_latents
             user_lat = sil
@@ -802,6 +813,8 @@ class Haru4BBackbone(HaruBackboneBase):
             hidden_chunks.append(h_chunk.cpu().numpy().astype(np.float32))
 
         del cache
+        if dev.type == "cuda" and num_ticks > 600:
+            torch.cuda.empty_cache()
         hidden_np = np.concatenate(hidden_chunks, axis=0)
         if return_user_latent:
             assert user_latents_np is not None
