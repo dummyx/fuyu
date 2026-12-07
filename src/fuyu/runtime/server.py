@@ -42,6 +42,9 @@ VRMA_QA_PRESETS: dict[str, tuple[str, Path]] = {
     "live_neural": ("Fuyu Live Neural Output", Path("outputs/live_haru_fuyu_acting.vrma")),
     "motionx_wave": ("Motion-X++ Wave (Full-Body 52)", Path("outputs/preview_motionx_wave.vrma")),
     "seamless_actor": ("Seamless Actor Dyadic (Full-Body 52)", Path("outputs/preview_seamless_dyadic.vrma")),
+    "v2_canary_wave": ("Fuyu v2 Canary: Wave (Full-Body 52)", Path("outputs/v2_canary_wave.vrma")),
+    "v2_canary_shrug": ("Fuyu v2 Canary: Shrug (Full-Body 52)", Path("outputs/v2_canary_shrug.vrma")),
+    "v2_beat2_gen": ("Fuyu v2 Generated: BEAT2 (Full-Body 52)", Path("outputs/v2_beat2_gen.vrma")),
 }
 
 
@@ -83,6 +86,8 @@ def create_app(
     enable_semantic_teacher: bool = True,
     speak_first: bool = False,
     device_str: str = "auto",
+    motion_proj_path: Path | None = None,
+    haru_quantize: int | None = None,
 ) -> FastAPI:
     device = select_device(device_str)
     # MLX requires all GPU calls to run on the exact same thread that loaded the model
@@ -99,8 +104,10 @@ def create_app(
             haru_repo_id=haru_repo_id,
             backend=backend,
             use_mock_backbone=(backend == "mock"),
+            haru_quantize=haru_quantize,
             haru_speak_first=speak_first,
             reference_audio_path=str(reference_audio) if reference_audio else None,
+            motion_proj_path=str(motion_proj_path) if (motion_proj_path and motion_proj_path.exists()) else None,
             vrm_profile=profile_name,
             live_semantic_teacher_alpha=0.55
             if (teacher is not None and ckpt_exists)
@@ -521,6 +528,9 @@ def main() -> None:
         help="Backbone: 'mlx' (real Haru-4B on Apple Silicon), 'torch' (CUDA), or 'mock'",
     )
     parser.add_argument("--ckpt", type=Path, default=DEFAULT_ACTING_CKPT)
+    parser.add_argument("--haru-model", type=str, default="higurashi-ai/Haru-4B", help="HF repo or local merged Haru-4B dir")
+    parser.add_argument("--motion-proj", type=Path, default=None, help="Optional Phase 4 MotionStreamProjector .pt")
+    parser.add_argument("--quantize", type=int, default=None, choices=[8], help="Optional 8-bit MLX quantization")
     parser.add_argument("--reference-wav", type=Path, default=None, help="Voice reference WAV")
     parser.add_argument("--profile", type=str, default="upper_body_22")
     parser.add_argument("--speak-first", action="store_true", help="Let Haru open the conversation")
@@ -537,12 +547,15 @@ def main() -> None:
 
     app = create_app(
         backend=args.backend,
+        haru_repo_id=args.haru_model,
         acting_ckpt=args.ckpt,
         reference_audio=ref_wav,
         profile_name=args.profile,
         enable_semantic_teacher=not args.no_semantic_teacher,
         speak_first=args.speak_first,
         device_str=args.device,
+        motion_proj_path=args.motion_proj,
+        haru_quantize=args.quantize,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

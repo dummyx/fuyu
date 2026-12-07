@@ -42,7 +42,10 @@ from fuyu.data.textgrid import (
     parse_textgrid,
     windowed_transcript,
 )
-from fuyu.modeling.haru_backbone import HaruMLXBackbone, get_character_card_for_lang
+from fuyu.modeling.haru_backbone import (
+    create_haru_feature_backbone,
+    get_character_card_for_lang,
+)
 from fuyu.vrm.kinematics import (
     pack_motion_vector,
     quat_to_rot6d,
@@ -613,6 +616,7 @@ def prepare_beat2_dataset(
     split_seed: int = 42,
     prefetch_workers: int = 6,
     overwrite: bool = False,
+    backend: str = "auto",
 ) -> list[Path]:
     """Download real BEAT2 human mocap clips & build fast, resumable `Haru-4B` + VRM `.npz` files."""
     t_wall_start = time.perf_counter()
@@ -696,20 +700,19 @@ def prepare_beat2_dataset(
     need_haru = extract_haru_features and (bool(pending_speaking) or bool(duplex_jobs))
     need_ser = extract_ser_emotions and bool(pending_speaking)
 
-    haru_backbone: HaruMLXBackbone | None = None
+    haru_backbone = None
     if need_haru:
-        print("Loading real higurashi-ai/Haru-4B (MLX) for causal 7.5 Hz feature extraction...")
-        haru_backbone = HaruMLXBackbone(repo_or_path=haru_repo)
+        print(f"Loading real {haru_repo} (backend={backend}) for causal 7.5 Hz feature extraction...")
+        haru_backbone = create_haru_feature_backbone(backend=backend, repo_id=haru_repo)
 
     ser_engine: RealSemanticEmotionEngine | None = None
     if need_ser:
-        print("Loading real pretrained Wav2Vec2 SER + multilingual Text Emotion engine (batched)...")
-        ser_engine = RealSemanticEmotionEngine(load_audio_ser=True, load_text_emo=True)
+        ser_dev = "cuda" if (backend == "torch" and torch.cuda.is_available()) else None
+        print(f"Loading real pretrained Wav2Vec2 SER + multilingual Text Emotion engine (batched, device={ser_dev or 'auto'})...")
+        ser_engine = RealSemanticEmotionEngine(load_audio_ser=True, load_text_emo=True, device=ser_dev)
 
-    pad_token_id = (
-        int(haru_backbone.mlx_model.config.pad_token_id) if haru_backbone is not None else 248076
-    )
-    haru_tokenizer = haru_backbone.mlx_model.tokenizer if haru_backbone is not None else None
+    pad_token_id = int(haru_backbone.pad_token_id) if haru_backbone is not None else 248076
+    haru_tokenizer = haru_backbone.tokenizer if haru_backbone is not None else None
 
     saved_paths: list[Path] = [
         out_dir / f"{b}.npz" for _, _, b in selected_items if (out_dir / f"{b}.npz").exists()
@@ -1161,6 +1164,7 @@ def main() -> None:
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--split-mode", type=str, default="auto", choices=["auto", "speaker", "clip"])
     parser.add_argument("--prefetch-workers", type=int, default=6)
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "mlx", "torch"])
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -1176,6 +1180,7 @@ def main() -> None:
         split_mode=args.split_mode,
         prefetch_workers=args.prefetch_workers,
         overwrite=args.overwrite,
+        backend=args.backend,
     )
 
 

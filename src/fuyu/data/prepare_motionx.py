@@ -26,7 +26,7 @@ from fuyu.data.retarget_smplx_vrm import (
     retarget_flame_to_vrm_expressions,
     smplx322_to_vrm,
 )
-from fuyu.modeling.haru_backbone import HaruMLXBackbone
+from fuyu.modeling.haru_backbone import create_haru_feature_backbone
 from fuyu.vrm.kinematics import forward_kinematics, rot6d_to_matrix, unpack_motion_vector
 from fuyu.vrm.spec import ACT_TAG_TO_IDX, ACT_TAGS, VRM_SUBFRAMES_PER_TICK, get_vrm_profile
 
@@ -50,11 +50,49 @@ _ACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def infer_act_from_caption(caption: str) -> int:
+_BOW_NON_GREETING_RE = re.compile(
+    r"\b(violin|viola|cello|bass|gaohu|erhu|fiddle|instrument|string|play(?:ing|s)?|"
+    r"archery|arrow|hair|ribbon|tie|shoe|shoelace|crossbow|longbow|rainbow)\b",
+    re.I,
+)
+
+
+def infer_act_from_caption(caption: str, subset: str = "") -> int:
+    sub_l = subset.strip().lower()
     for tag, pat in _ACT_PATTERNS:
         if pat.search(caption):
+            if tag == "bow" and (sub_l == "music" or _BOW_NON_GREETING_RE.search(caption)):
+                continue
             return ACT_TAG_TO_IDX[tag]
     return ACT_TAG_TO_IDX["beat_subtle"]
+
+
+def relabel_motionx_dir(out_dir: Path) -> dict[str, int]:
+    """Fast metadata-only relabel of `act_idx` across cached Motion-X++ `.npz` files."""
+    files = sorted(out_dir.glob("*.npz"))
+    changed = 0
+    hist: Counter[str] = Counter()
+    for p in files:
+        sub = p.stem.split("__")[0] if "__" in p.stem else ""
+        with np.load(p, allow_pickle=False) as d:
+            cap = str(d["caption_text"].item()) if "caption_text" in d else p.stem.replace("_", " ")
+            old_act = int(d["act_idx"][0]) if "act_idx" in d and d["act_idx"].size > 0 else -1
+            new_act = infer_act_from_caption(cap, subset=sub)
+            hist[ACT_TAGS[new_act]] += 1
+            if new_act == old_act:
+                continue
+            payload = {k: d[k] for k in d.files}
+            n_ticks = int(payload["act_idx"].shape[0])
+            payload["act_idx"] = np.full((n_ticks,), new_act, dtype=np.int64)
+        tmp_path = p.with_name(f".{p.stem}.relabel.tmp.npz")
+        np.savez_compressed(tmp_path, **payload)
+        os.replace(tmp_path, p)
+        changed += 1
+    print(
+        f"[Motion-X++ relabel] scanned={len(files)} updated={changed} | breakdown={dict(hist.most_common())}",
+        flush=True,
+    )
+    return dict(hist)
 
 
 def _extract_pose_summary(raw_json_bytes: bytes | None) -> str:
@@ -124,6 +162,7 @@ def prepare_motionx(
     min_frames: int = 32,
     max_frames: int = 600,
     local_files_only: bool = False,
+    backend: str = "auto",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
@@ -175,7 +214,7 @@ def prepare_motionx(
                     caption = z_sem.read(sem_name).decode("utf-8", "replace").strip()
                 if not caption:
                     caption = raw_stem.replace("_", " ")
-                act_id = infer_act_from_caption(caption)
+                act_id = infer_act_from_caption(caption, subset=sub)
                 entry = (sub, npy_name, caption, pos_name, f"{sub}__{_safe_stem(npy_name)}")
                 if act_id != ACT_TAG_TO_IDX["beat_subtle"]:
                     priority_items.append(entry)
@@ -199,10 +238,10 @@ def prepare_motionx(
         flush=True,
     )
 
-    backbone: HaruMLXBackbone | None = None
+    backbone = None
     if pending:
-        print("[Motion-X++] Loading frozen Haru-4B (MLX) for caption_emb extraction...", flush=True)
-        backbone = HaruMLXBackbone()
+        print(f"[Motion-X++] Loading frozen Haru-4B (backend={backend}) for caption_emb extraction...", flush=True)
+        backbone = create_haru_feature_backbone(backend=backend)
 
     # Open zip handles once per subset for fast streaming
     open_sm = {sub: zipfile.ZipFile(zip_paths[(sub, "smplx")]) for sub in subsets}
@@ -263,7 +302,7 @@ def prepare_motionx(
                     emotion_5=emo_30,
                     flame_top10=flame_top10_30,
                 )
-                act_id = infer_act_from_caption(caption)
+                act_id = infer_act_from_caption(caption, subset=sub)
                 act_hist[ACT_TAGS[act_id]] += 1
 
                 va_75 = np.zeros((n_ticks, 2), dtype=np.float16)
@@ -328,12 +367,23 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("data/motionx_vrm"))
     parser.add_argument("--max-clips", type=int, default=4000)
     parser.add_argument("--local-only", action="store_true")
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "mlx", "torch"])
+    parser.add_argument(
+        "--relabel-dir",
+        type=Path,
+        default=None,
+        help="Run fast metadata-only act_idx relabel on an existing motionx_vrm directory and exit.",
+    )
     args = parser.parse_args()
+    if args.relabel_dir is not None:
+        relabel_motionx_dir(args.relabel_dir)
+        return
     prepare_motionx(
         subsets=tuple(args.subsets),
         out_dir=args.out_dir,
         max_clips=args.max_clips,
         local_files_only=args.local_only,
+        backend=args.backend,
     )
 
 

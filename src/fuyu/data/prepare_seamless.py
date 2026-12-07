@@ -21,7 +21,10 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 from fuyu.data.retarget_smplx_vrm import canonicalize_face_features, smplh_to_vrm
-from fuyu.modeling.haru_backbone import HaruMLXBackbone, get_character_card_for_lang
+from fuyu.modeling.haru_backbone import (
+    create_haru_feature_backbone,
+    get_character_card_for_lang,
+)
 from fuyu.vrm.spec import (
     ACT_TAG_TO_IDX,
     HARU_FRAME_SAMPLES,
@@ -108,12 +111,51 @@ def _find_valid_spans(valid_mask: np.ndarray, min_frames: int = 90) -> list[tupl
     return spans
 
 
+def download_seamless_shards(
+    raw_dir: Path,
+    shard_indices: list[int],
+    split: str = "improvised/dev",
+) -> None:
+    """Download selected Seamless Interaction WebDataset tars and extract ONLY `.npz/.wav/.json` (skip `.mp4`)."""
+    import tarfile
+
+    from huggingface_hub import hf_hub_download
+
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for idx in shard_indices:
+        fname = f"{split}/{idx:04d}.tar"
+        print(f"[Seamless] Downloading {fname} from facebook/seamless-interaction...", flush=True)
+        tar_path = hf_hub_download(
+            repo_id="facebook/seamless-interaction",
+            filename=fname,
+            repo_type="dataset",
+        )
+        extracted = 0
+        with tarfile.open(tar_path, "r") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                base = Path(member.name).name
+                if not base.endswith((".npz", ".wav", ".json")):
+                    continue
+                dest = raw_dir / base
+                if dest.exists():
+                    continue
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    continue
+                dest.write_bytes(src_f.read())
+                extracted += 1
+        print(f"[Seamless] Extracted {extracted} .npz/.wav/.json files from {fname} -> {raw_dir}", flush=True)
+
+
 def prepare_seamless(
     raw_dir: Path = Path("data/raw/seamless_dev"),
     out_dir: Path = Path("data/seamless_vrm"),
     chunk_seconds: float = 40.0,
     min_seconds: float = 3.0,
     max_chunks: int = 0,
+    backend: str = "auto",
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
@@ -142,7 +184,7 @@ def prepare_seamless(
         flush=True,
     )
 
-    backbone = HaruMLXBackbone()
+    backbone = create_haru_feature_backbone(backend=backend)
     en_card = get_character_card_for_lang("en")
     chunk_frames = int(round(chunk_seconds * VRM_FRAME_RATE_HZ))
     min_frames = int(round(min_seconds * VRM_FRAME_RATE_HZ))
@@ -396,12 +438,24 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path("data/seamless_vrm"))
     parser.add_argument("--chunk-seconds", type=float, default=40.0)
     parser.add_argument("--max-chunks", type=int, default=0)
+    parser.add_argument("--backend", type=str, default="auto", choices=["auto", "mlx", "torch"])
+    parser.add_argument(
+        "--download-shards",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Optional shard indices (e.g. 0 1 2 3) to download from facebook/seamless-interaction before prepping.",
+    )
+    parser.add_argument("--split", type=str, default="improvised/dev")
     args = parser.parse_args()
+    if args.download_shards:
+        download_seamless_shards(args.raw_dir, args.download_shards, split=args.split)
     prepare_seamless(
         raw_dir=args.raw_dir,
         out_dir=args.out_dir,
         chunk_seconds=args.chunk_seconds,
         max_chunks=args.max_chunks,
+        backend=args.backend,
     )
 
 

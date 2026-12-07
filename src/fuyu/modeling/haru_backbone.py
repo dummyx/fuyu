@@ -49,15 +49,16 @@ DEFAULT_CHARACTER_CARD = (
 
 
 def _load_official_haru_card(lang: str) -> dict[str, Any] | None:
-    try:
-        card_path = resources.files("haru_mlx") / "assets" / "cards" / f"{lang}.json"
-        data = json.loads(card_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data:
-            first = next(iter(data.values()))
-            if isinstance(first, dict):
-                return dict(first)
-    except Exception:
-        pass
+    for pkg in ("haru_mlx", "haru"):
+        try:
+            card_path = resources.files(pkg) / "assets" / "cards" / f"{lang}.json"
+            data = json.loads(card_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                first = next(iter(data.values()))
+                if isinstance(first, dict):
+                    return dict(first)
+        except Exception:
+            continue
     return None
 
 
@@ -175,13 +176,16 @@ def get_builtin_character_cards() -> dict[str, dict[str, str]]:
 
     templates: dict[str, Any] | None = None
     render_fn = None
-    try:
-        from haru_mlx.prompt import card_templates, render_card
+    for mod_name in ("haru_mlx.prompt", "haru.prompt"):
+        try:
+            import importlib
 
-        templates = card_templates().get("templates", {})
-        render_fn = render_card
-    except Exception:
-        templates = None
+            p_mod = importlib.import_module(mod_name)
+            templates = p_mod.card_templates().get("templates", {})
+            render_fn = p_mod.render_card
+            break
+        except Exception:
+            continue
 
     cards: dict[str, dict[str, str]] = {}
     for card_id, label, lang, fields in specs:
@@ -234,6 +238,7 @@ class HaruBackboneBase(nn.Module):
         user_audio_pcm: torch.Tensor,
         state: Any,
         system_prompt: str | None = None,
+        prev_motion_latent: torch.Tensor | None = None,
     ) -> tuple[HaruStepOutput, Any]:
         raise NotImplementedError
 
@@ -256,6 +261,7 @@ class HaruMLXBackbone(HaruBackboneBase):
         guidance_scale: float = 1.5,
         temperature: float = 0.7,
         eop_bias: float = 0.0,
+        motion_proj_path: str | Path | None = None,
     ) -> None:
         super().__init__()
         try:
@@ -280,17 +286,53 @@ class HaruMLXBackbone(HaruBackboneBase):
         self.hidden_size = int(self.mlx_model.config.lm["hidden_size"])
         self.audio_latent_dim = int(self.mlx_model.config.latent_dim)
 
+        # Optional native 4th stream projector (`z_body_face 80-D -> 2560-D`) loaded into MLX arrays
+        self._motion_proj_mlx: dict[str, Any] | None = None
+        if motion_proj_path is not None and Path(motion_proj_path).is_file():
+            mp_ckpt = torch.load(motion_proj_path, map_location="cpu", weights_only=True)
+            sd = mp_ckpt.get("motion_proj", mp_ckpt)
+            dt = self.mlx_model.dtype
+            self._motion_proj_mlx = {
+                "fc1_w": mx.array(sd["fc1.weight"].float().numpy()).astype(dt),
+                "fc1_b": mx.array(sd["fc1.bias"].float().numpy()).astype(dt),
+                "norm_w": mx.array(sd["norm.weight"].float().numpy()).astype(dt),
+                "fc2_w": mx.array(sd["fc2.weight"].float().numpy()).astype(dt),
+                "fc2_b": mx.array(sd["fc2.bias"].float().numpy()).astype(dt),
+            }
+            mx.eval(*self._motion_proj_mlx.values())
+
         self.reference_pcm: np.ndarray | None = None
         if reference_audio_path is not None and Path(reference_audio_path).exists():
             from haru_mlx.audio import load_audio, prepare_reference
 
             self.reference_pcm = prepare_reference(load_audio(str(reference_audio_path)))
 
+    def _project_motion_mlx(self, z_prev_np: np.ndarray | None) -> Any | None:
+        if self._motion_proj_mlx is None or z_prev_np is None:
+            return None
+        mx = self._mx
+        mp = self._motion_proj_mlx
+        x = mx.array(z_prev_np.reshape(1, 1, -1), dtype=mp["fc1_w"].dtype)
+        h = x @ mp["fc1_w"].T + mp["fc1_b"]
+        rms = mx.sqrt(mx.mean(h.astype(mx.float32) ** 2, axis=-1, keepdims=True) + 1e-6)
+        h = (h.astype(mx.float32) / rms).astype(h.dtype) * mp["norm_w"]
+        return h @ mp["fc2_w"].T + mp["fc2_b"]
+
+    @property
+    def tokenizer(self) -> Any:
+        return self.mlx_model.tokenizer
+
+    @property
+    def pad_token_id(self) -> int:
+        return int(self.mlx_model.config.pad_token_id)
+
     def _make_instrumented_session(self, system_prompt: str | None = None) -> Any:
         """Build a `DuplexSession` subclass that captures real `hidden` & latents at every step."""
         haru_mlx = self._haru_mlx
         mx = self._mx
         parent_cls = haru_mlx.DuplexSession
+
+        outer_self = self
 
         class _InstrumentedDuplexSession(parent_cls):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -300,7 +342,11 @@ class HaruMLXBackbone(HaruBackboneBase):
                 self.last_user_latent_np: np.ndarray | None = None
                 self._pending_user_latent: Any = None
 
-            def step(self, user_audio: np.ndarray | None = None):
+            def step(
+                self,
+                user_audio: np.ndarray | None = None,
+                prev_motion_np: np.ndarray | None = None,
+            ):
                 if self._latent is None:
                     raise RuntimeError("call start() first")
                 import time
@@ -317,6 +363,9 @@ class HaruMLXBackbone(HaruBackboneBase):
                 user_latent = model.codec.sample(self._codec.pop(), self._next_key())
                 self._pending_user_latent = model.scale_latents(user_latent[:, -1])
                 embeddings = model.embed(self._token[None], self._latent[None], user_latent)
+                m_emb = outer_self._project_motion_mlx(prev_motion_np)
+                if m_emb is not None:
+                    embeddings = embeddings + m_emb
                 hidden = model(embeddings, self._cache)[:, -1]
                 return self._emit(hidden, started)
 
@@ -367,6 +416,7 @@ class HaruMLXBackbone(HaruBackboneBase):
         user_audio_pcm: torch.Tensor,
         state: dict,
         system_prompt: str | None = None,
+        prev_motion_latent: torch.Tensor | None = None,
     ) -> tuple[HaruStepOutput, dict]:
         if user_audio_pcm.ndim == 2:
             user_np = user_audio_pcm[0].detach().cpu().numpy().astype(np.float32)
@@ -380,6 +430,12 @@ class HaruMLXBackbone(HaruBackboneBase):
 
         user_rms = float(np.sqrt(np.mean(user_np**2) + 1e-12))
 
+        prev_m_np = (
+            prev_motion_latent[0].detach().cpu().float().numpy()
+            if (prev_motion_latent is not None and prev_motion_latent.ndim >= 2)
+            else (prev_motion_latent.detach().cpu().float().numpy() if prev_motion_latent is not None else None)
+        )
+
         session = state["session"]
         if session is None:
             session = self._make_instrumented_session(system_prompt=system_prompt)
@@ -387,7 +443,7 @@ class HaruMLXBackbone(HaruBackboneBase):
             state["session"] = session
             state["started"] = True
         else:
-            frame = session.step(user_np)
+            frame = session.step(user_np, prev_motion_np=prev_m_np)
 
         target_dev = state.get("device", torch.device("cpu"))
         hidden_t = torch.from_numpy(session.last_hidden_np).to(target_dev)  # (1, 2560)
@@ -585,6 +641,8 @@ class Haru4BBackbone(HaruBackboneBase):
         repo_id: str = "higurashi-ai/Haru-4B",
         system_prompt: str = DEFAULT_CHARACTER_CARD,
         freeze: bool = True,
+        device: str | torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         try:
@@ -598,13 +656,157 @@ class Haru4BBackbone(HaruBackboneBase):
         self._session_cls = DuplexSession
         self.repo_id = repo_id
         self.system_prompt = system_prompt
-        self.model = HaruModel.from_pretrained(repo_id)
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        if dtype is None and str(device).startswith("cuda"):
+            dtype = torch.bfloat16
+        self.model = HaruModel.from_pretrained(repo_id, device=device, dtype=dtype)
         self.hidden_size = int(getattr(self.model.config, "hidden_size", 2560))
         self.audio_latent_dim = int(getattr(self.model.config, "latent_dim", 64))
         if freeze:
             for p in self.model.parameters():
                 p.requires_grad = False
             self.model.eval()
+
+    @property
+    def tokenizer(self) -> Any:
+        return self.model.tokenizer
+
+    @property
+    def pad_token_id(self) -> int:
+        return int(self.model.config.pad_token_id)
+
+    @torch.no_grad()
+    def extract_text_embedding(self, text: str, max_tokens: int = 128) -> np.ndarray:
+        """Fast single-pass frozen `Haru-4B` (PyTorch) LM hidden state for a text caption."""
+        model = self.model
+        clean = (text or "").strip() or "standing naturally"
+        prompt_str = f"<|im_start|>user\n{clean}<|im_end|>\n"
+        ids = model.tokenizer.encode(prompt_str, add_special_tokens=False).ids[:max_tokens]
+        if not ids:
+            ids = [self.pad_token_id]
+        tok = torch.tensor([ids], device=model.device, dtype=torch.long)
+        emb = model.lm.embed_tokens(tok)
+        h = model.lm(inputs_embeds=emb, use_cache=False).last_hidden_state[0, -1]
+        return h.float().cpu().numpy().astype(np.float16)
+
+    @torch.no_grad()
+    def extract_sequence_features(
+        self,
+        audio_24k: np.ndarray,
+        role: str = "model",
+        system_prompt: str = DEFAULT_CHARACTER_CARD,
+        chunk_size: int = 512,
+        text_tokens: np.ndarray | None = None,
+        user_audio_24k: np.ndarray | None = None,
+        shift_causal: bool = True,
+        return_user_latent: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """PyTorch CUDA mirror of `HaruMLXBackbone.extract_sequence_features` (scaled latents)."""
+        from haru.prompt import build_prompt, silence_latent
+
+        model = self.model
+        cfg = model.config
+        dev = model.device
+        pcm = np.asarray(audio_24k, dtype=np.float32).reshape(-1)
+        num_ticks = pcm.shape[0] // HARU_FRAME_SAMPLES
+        if num_ticks == 0:
+            empty_h = np.zeros((0, self.hidden_size), dtype=np.float32)
+            empty_a = np.zeros((0, self.audio_latent_dim), dtype=np.float32)
+            if return_user_latent:
+                return empty_h, empty_a, empty_a.copy()
+            return empty_h, empty_a
+        pcm = pcm[: num_ticks * HARU_FRAME_SAMPLES]
+
+        mean_lat = model.codec.encode(torch.from_numpy(pcm))
+        raw_latents = mean_lat[0, :num_ticks, :].float()  # (T_7.5, 64)
+
+        sil_1 = silence_latent(model.codec).to(dev)
+        sil = sil_1.unsqueeze(0).expand(num_ticks, self.audio_latent_dim)
+        if role == "duplex" and user_audio_24k is not None:
+            u_pcm = np.asarray(user_audio_24k, dtype=np.float32).reshape(-1)
+            need = num_ticks * HARU_FRAME_SAMPLES
+            if u_pcm.shape[0] < need:
+                u_pcm = np.pad(u_pcm, (0, need - u_pcm.shape[0]))
+            else:
+                u_pcm = u_pcm[:need]
+            u_mean = model.codec.encode(torch.from_numpy(u_pcm))
+            model_lat = raw_latents
+            user_lat = u_mean[0, :num_ticks, :].float()
+        elif role == "model":
+            model_lat = raw_latents
+            user_lat = sil
+        else:
+            model_lat = sil
+            user_lat = raw_latents
+
+        audio_latents_np = model.scale_latents(model_lat).float().cpu().numpy().astype(np.float32)
+        user_latents_np = (
+            model.scale_latents(user_lat).float().cpu().numpy().astype(np.float32)
+            if return_user_latent
+            else None
+        )
+
+        cache = model.new_cache()
+        prompt = build_prompt(
+            cfg,
+            model.codec,
+            model.tokenizer,
+            system_prompt=system_prompt,
+            reference=None,
+            speak_first=(role in ("model", "duplex")),
+        )
+        n_prompt = prompt.length
+        last_prompt_hidden: np.ndarray | None = None
+        for s in range(0, n_prompt, chunk_size):
+            e = min(n_prompt, s + chunk_size)
+            span = slice(s, e)
+            p_emb = model.embed(
+                prompt.tokens[None, span],
+                prompt.model_latents[None, span],
+                prompt.user_latents[None, span],
+                prompt.model_mask[None, span],
+                prompt.user_mask[None, span],
+            )
+            p_h = model(p_emb, cache)[:, -1].float()
+            last_prompt_hidden = p_h.cpu().numpy().astype(np.float32)
+
+        if text_tokens is not None:
+            tok_np = np.asarray(text_tokens, dtype=np.int64).reshape(-1)
+            if tok_np.shape[0] < num_ticks:
+                tok_np = np.pad(
+                    tok_np, (0, num_ticks - tok_np.shape[0]), constant_values=self.pad_token_id
+                )
+            else:
+                tok_np = tok_np[:num_ticks]
+            tokens = torch.from_numpy(tok_np).to(dev, dtype=torch.long)
+        else:
+            tokens = torch.full((num_ticks,), self.pad_token_id, device=dev, dtype=torch.long)
+
+        hidden_chunks: list[np.ndarray] = []
+        if shift_causal:
+            assert last_prompt_hidden is not None
+            hidden_chunks.append(last_prompt_hidden)
+            feed_len = num_ticks - 1
+        else:
+            feed_len = num_ticks
+
+        for s in range(0, feed_len, chunk_size):
+            e = min(feed_len, s + chunk_size)
+            emb = model.embed(
+                tokens[None, s:e],
+                model_lat[None, s:e],
+                user_lat[None, s:e],
+            )
+            h_chunk = model(emb, cache)[0].float()
+            hidden_chunks.append(h_chunk.cpu().numpy().astype(np.float32))
+
+        del cache
+        hidden_np = np.concatenate(hidden_chunks, axis=0)
+        if return_user_latent:
+            assert user_latents_np is not None
+            return hidden_np, audio_latents_np, user_latents_np
+        return hidden_np, audio_latents_np
 
     def reset_state(self, batch_size: int = 1, device: torch.device | str = "cpu") -> dict:
         return {"session": None, "device": torch.device(device), "step": 0}
@@ -615,6 +817,7 @@ class Haru4BBackbone(HaruBackboneBase):
         user_audio_pcm: torch.Tensor,
         state: dict,
         system_prompt: str | None = None,
+        prev_motion_latent: torch.Tensor | None = None,
     ) -> tuple[HaruStepOutput, dict]:
         user_np = user_audio_pcm.reshape(-1).detach().cpu().numpy().astype(np.float32)
         user_rms = float(np.sqrt(np.mean(user_np**2) + 1e-12))
@@ -692,6 +895,7 @@ class MockHaruBackbone(HaruBackboneBase):
         user_audio_pcm: torch.Tensor,
         state: dict,
         system_prompt: str | None = None,
+        prev_motion_latent: torch.Tensor | None = None,
     ) -> tuple[HaruStepOutput, dict]:
         if user_audio_pcm.ndim == 1:
             user_audio_pcm = user_audio_pcm.unsqueeze(0)
@@ -768,3 +972,24 @@ class MockHaruBackbone(HaruBackboneBase):
             ),
             next_state,
         )
+
+
+def create_haru_feature_backbone(
+    backend: str = "auto",
+    repo_id: str = "higurashi-ai/Haru-4B",
+    device: str | None = None,
+) -> HaruMLXBackbone | Haru4BBackbone:
+    """Create a frozen `Haru-4B` feature extractor (`HaruMLXBackbone` on Apple Silicon or `Haru4BBackbone` on CUDA)."""
+    mode = backend.strip().lower()
+    if mode not in ("auto", "mlx", "torch"):
+        raise ValueError(f"Unsupported backend '{backend}'; expected one of 'auto', 'mlx', 'torch'.")
+    if mode == "mlx":
+        return HaruMLXBackbone(repo_or_path=repo_id)
+    if mode == "torch":
+        return Haru4BBackbone(repo_id=repo_id, freeze=True, device=device)
+    try:
+        import haru_mlx  # noqa: F401
+
+        return HaruMLXBackbone(repo_or_path=repo_id)
+    except ImportError:
+        return Haru4BBackbone(repo_id=repo_id, freeze=True, device=device)
