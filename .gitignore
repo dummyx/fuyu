@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Checkpoints & data
+/checkpoints/
+/data/
+/outputs/
+/third_party/
+.env
+.env.*
+*.safetensors
+*.pt
+*.ckpt
+*.vrm
+*.vrma
+
+# Web
+web/node_modules/
+web/dist/
+
+# OS
+.DS_Store

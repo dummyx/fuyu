@@ -1,0 +1,75 @@
+# Canonical VRM 1.0 Normalized Humanoid Specification for Fuyu
+# Coordinate system: right-handed, +Y up, +Z forward (VRM 1.0 VRMC_vrm / VRMC_vrm_animation)
+schema_version: "1.0"
+frame_rate_hz: 30.0
+duplex_clock_hz: 7.5
+subframes_per_tick: 4
+
+default_profile: "upper_body_22"
+
+profiles:
+  upper_body_22:
+    description: "Upper-body, head/gaze, and compact hand articulation for conversational/VTuber VRM avatars."
+    bones:
+      - hips
+      - spine
+      - chest
+      - upperChest
+      - neck
+      - head
+      - leftShoulder
+      - leftUpperArm
+      - leftLowerArm
+      - leftHand
+      - rightShoulder
+      - rightUpperArm
+      - rightLowerArm
+      - rightHand
+      - leftThumbProximal
+      - leftIndexProximal
+      - leftMiddleProximal
+      - leftRingProximal
+      - rightThumbProximal
+      - rightIndexProximal
+      - rightMiddleProximal
+      - rightRingProximal
+    include_hips_position: true
+    include_foot_contact: false
+
+  full_body_52:
+    description: "Full VRM 1.0 Humanoid skeleton (torso, head, arms, legs, and full finger chains)."
+    include_hips_position: true
+    include_foot_contact: true
+
+emotion_presets:
+  - happy
+  - angry
+  - sad
+  - relaxed
+  - surprised
+
+viseme_presets:
+  - aa
+  - ih
+  - ou
+  - ee
+  - oh
+
+act_tags:
+  - listen_idle
+  - nod_backchannel
+  - nod_emphatic
+  - head_tilt_curious
+  - lean_in
+  - react_surprised
+  - beat_subtle
+  - beat_emphatic
+  - open_palms_explain
+  - point_self
+  - point_forward
+  - shrug
+  - wave
+  - bow
+  - shake_head_no
+  - think_hand_chin
+  - interrupt_yield

@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fuyu"
+version = "0.1.0"
+description = "Full-duplex acting model (speech + semantically coherent emotion and 3D VRM motion) built on higurashi-ai/Haru-4B"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "msgpack>=1.0.8",
+    "safetensors>=0.4.3",
+    "websockets>=12.0",
+    "fastapi>=0.111.0",
+    "uvicorn[standard]>=0.30.0",
+]
+
+[project.optional-dependencies]
+haru = [
+    "transformers>=4.46.0",
+    "accelerate>=0.34.0",
+    "huggingface-hub>=0.26.0",
+    "peft>=0.12.0",
+    "scipy>=1.13.0",
+    "soundfile>=0.13.0",
+]
+mlx = [
+    "mlx>=0.32.0",
+    "tokenizers>=0.21.0",
+    "huggingface-hub>=0.26.0",
+    "scipy>=1.13.0",
+    "soundfile>=0.13.0",
+    "transformers>=4.46.0",
+]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.5.0",
+]
+
+[project.scripts]
+fuyu-server = "fuyu.runtime.server:main"
+fuyu-export-vrma = "fuyu.vrm.vrma_io:cli_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fuyu"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

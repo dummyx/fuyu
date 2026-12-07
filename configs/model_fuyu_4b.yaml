@@ -1,0 +1,38 @@
+# Fuyu Duplex Acting Model Configuration (based on higurashi-ai/Haru-4B)
+model:
+  haru_repo_id: "higurashi-ai/Haru-4B"
+  hidden_size: 2560
+  audio_latent_dim: 64
+  sample_rate: 24000
+  frame_samples: 3200
+  frame_rate: 7.5
+  subframes_per_tick: 4  # 7.5 Hz * 4 = 30 Hz VRM motion output
+  freeze_backbone: true
+
+vrm:
+  profile: "upper_body_22"
+  motion_latent_dim: 64
+
+semantic_head:
+  hidden_dim: 512
+  dropout: 0.1
+  num_emotions: 5
+  num_acts: 17
+
+motion_vae:
+  latent_dim: 64
+  hidden_dim: 384
+  num_res_blocks: 3
+  kl_weight: 1.0e-4
+
+motion_meanflow:
+  hidden_dim: 1024
+  num_layers: 4
+  time_embed_dim: 128
+  proprioception_dropout: 0.15  # scheduled noise/dropout for stable long-horizon rollout
+
+viseme_extractor:
+  sample_rate: 24000
+  frame_samples: 3200
+  subframes_per_tick: 4
+  smoothing_alpha: 0.35

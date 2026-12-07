@@ -1,0 +1,43 @@
+# Three-Stage Training Configuration for Fuyu
+
+stage0_motion_vae:
+  batch_size: 32
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-4
+  epochs: 80
+  window_ticks: 30          # 4.0 seconds @ 7.5 Hz (120 frames @ 30 Hz)
+  loss_weights:
+    rot6d: 1.0
+    hips_pos: 2.0
+    fk_joint_pos: 2.5
+    velocity: 1.0
+    acceleration: 0.5
+    kl: 1.0e-4
+
+stage1_acting_heads:
+  freeze_haru_backbone: true
+  batch_size: 16
+  learning_rate: 2.0e-4
+  weight_decay: 1.0e-2
+  epochs: 40
+  window_ticks: 60          # 8.0 seconds @ 7.5 Hz
+  proprioception_noise_std: 0.05
+  loss_weights:
+    emotion: 1.0
+    valence_arousal: 0.5
+    act_tag: 1.0
+    gaze_blink: 0.5
+    motion_meanflow: 2.0
+
+stage2_joint_lora:
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+  audio_only_mix_ratio: 0.5  # preserve Haru-4B duplex speech quality
+  learning_rate: 5.0e-5
+  epochs: 10

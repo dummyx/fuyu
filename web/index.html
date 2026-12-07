@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Fuyu — Full-Duplex Acting Model VRM Viewer</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0e14;
+        --panel: rgba(16, 21, 32, 0.9);
+        --border: rgba(255, 255, 255, 0.12);
+        --accent: #6ee7b7;
+        --accent-2: #38bdf8;
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        overflow: hidden;
+      }
+      #viewport { width: 100vw; height: 100vh; display: block; }
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        width: 356px;
+        max-height: calc(100vh - 28px);
+        overflow-y: auto;
+        background: var(--panel);
+        backdrop-filter: blur(14px);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.02em; }
+      .sub { font-size: 11px; color: var(--muted); }
+      .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        background: rgba(0, 0, 0, 0.32);
+        padding: 3px;
+        border-radius: 9px;
+      }
+      .tab-btn {
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        padding: 6px 8px;
+        border-radius: 7px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .tab-btn.active {
+        background: rgba(110, 231, 183, 0.16);
+        color: var(--accent);
+      }
+      .section {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .hidden { display: none !important; }
+      button, label.file-btn, select {
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid var(--border);
+        color: var(--text);
+        padding: 6px 10px;
+        border-radius: 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+        transition: background 0.15s;
+      }
+      button:hover, label.file-btn:hover { background: rgba(255, 255, 255, 0.16); }
+      button.primary { background: #10b981; color: #052e16; border-color: transparent; font-weight: 600; }
+      button.primary:hover { background: #34d399; }
+      button.active-mic { background: #ef4444; color: #fff; border-color: transparent; font-weight: 600; }
+      input[type="file"] { display: none; }
+      label.chk {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11.5px;
+        color: var(--muted);
+        cursor: pointer;
+      }
+      select { width: 100%; background: #151b29; }
+      textarea {
+        width: 100%;
+        min-height: 58px;
+        resize: vertical;
+        background: rgba(0, 0, 0, 0.35);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        color: var(--text);
+        font-family: inherit;
+        font-size: 11px;
+        padding: 6px 8px;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        padding: 3px 7px;
+        border-radius: 6px;
+        background: rgba(110, 231, 183, 0.12);
+        color: var(--accent);
+      }
+      .badge.blue {
+        background: rgba(56, 189, 248, 0.14);
+        color: var(--accent-2);
+      }
+      .bar-group { display: flex; flex-direction: column; gap: 4px; }
+      .bar-row { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+      .bar-label { width: 62px; color: var(--muted); }
+      .bar-track { flex: 1; height: 6px; background: rgba(255, 255, 255, 0.08); border-radius: 3px; overflow: hidden; }
+      .bar-fill { height: 100%; background: var(--accent); width: 0%; transition: width 0.08s linear; }
+      .scrubber-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+      .scrubber-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+      #transcript {
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: #d1d5db;
+        background: rgba(0, 0, 0, 0.32);
+        border-radius: 8px;
+        padding: 8px;
+        min-height: 44px;
+        max-height: 92px;
+        overflow-y: auto;
+      }
+      details summary {
+        font-size: 11.5px;
+        color: var(--muted);
+        cursor: pointer;
+        user-select: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="viewport"></canvas>
+    <div id="hud">
+      <div>
+        <h1>Fuyu Duplex Acting Viewer</h1>
+        <div class="sub">Haru-4B (7.5 Hz) → VRM 1.0 / 0.x (30→60 Hz)</div>
+      </div>
+
+      <div class="tabs">
+        <button id="tab-live" class="tab-btn active" type="button">Live Duplex</button>
+        <button id="tab-vrma" class="tab-btn" type="button">.VRMA Inspector</button>
+      </div>
+
+      <!-- Shared Avatar / Calibration Controls -->
+      <div class="row">
+        <label class="file-btn">
+          Load .VRM
+          <input id="vrm-file" type="file" accept=".vrm" />
+        </label>
+        <button id="btn-tpose" type="button">T-Pose</button>
+        <label class="chk">
+          <input id="chk-skeleton" type="checkbox" checked />
+          Skeleton (+Z)
+        </label>
+      </div>
+
+      <!-- Live Duplex Panel -->
+      <div id="panel-live" class="section">
+        <div class="row">
+          <button id="btn-connect" class="primary" type="button">Connect</button>
+          <button id="btn-mic" type="button">Start Mic (AEC)</button>
+          <button id="btn-sim" type="button">Sim Speech</button>
+          <button id="btn-reset" type="button">Reset</button>
+        </div>
+
+        <div class="bar-row" id="mic-meter-row">
+          <span class="bar-label" id="mic-status" style="width: 126px;">Mic: off</span>
+          <div class="bar-track"><div class="bar-fill" id="mic-level-fill" style="background: var(--accent-2);"></div></div>
+        </div>
+
+        <div class="row">
+          <select id="mic-device" style="flex:1; min-width: 160px;" title="Microphone input device">
+            <option value="">Default Microphone</option>
+          </select>
+          <label class="chk" title="Let Haru open the conversation automatically on Connect">
+            <input id="chk-speak-first" type="checkbox" />
+            Speak first
+          </label>
+        </div>
+
+        <div class="row">
+          <select id="voice-select" style="flex:1; min-width: 140px;" title="Haru-4B voice reference preset">
+            <option value="none">Voice: None (upload WAV)</option>
+          </select>
+          <label class="file-btn">
+            Upload .WAV
+            <input id="ref-wav-file" type="file" accept=".wav,.flac,.ogg,audio/*" />
+          </label>
+          <a id="btn-export" href="http://127.0.0.1:8765/api/export-vrma" download="fuyu_duplex_acting.vrma" style="text-decoration:none">
+            <button type="button">Export .VRMA</button>
+          </a>
+        </div>
+
+        <details>
+          <summary>Character Card &amp; Persona</summary>
+          <div style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
+            <select id="card-select">
+              <option value="">Loading server presets...</option>
+            </select>
+            <textarea id="card-prompt" placeholder="Haru character card prompt..."></textarea>
+            <div class="row">
+              <button id="btn-apply-card" type="button">Apply &amp; Reset Session</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- .VRMA Inspector Panel -->
+      <div id="panel-vrma" class="section hidden">
+        <div class="row">
+          <label class="file-btn">
+            Load .VRMA
+            <input id="vrma-file" type="file" accept=".vrma,.glb" />
+          </label>
+          <button id="btn-vrma-play" class="primary" type="button">Pause</button>
+          <select id="vrma-speed" style="width:auto;">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.5">1.5x</option>
+          </select>
+        </div>
+        <div class="row" id="vrma-presets-row"></div>
+        <div class="scrubber-row">
+          <input id="vrma-scrub" type="range" min="0" max="1" step="0.01" value="0" />
+          <span id="vrma-time">0.00 / 0.00s</span>
+        </div>
+      </div>
+
+      <!-- Shared Telemetry HUD -->
+      <div class="section">
+        <div class="row">
+          <span class="badge">State: <strong id="hud-state">disconnected</strong></span>
+          <span class="badge">Act: <strong id="hud-act">listen_idle</strong></span>
+          <span class="badge blue" id="hud-latency">-- ms</span>
+        </div>
+        <div class="sub" id="hud-va">Valence: +0.00 · Arousal: +0.00</div>
+        <div class="bar-group" id="emotion-bars"></div>
+        <div id="transcript">Drop a .vrm or .vrma file anywhere, or click Connect / .VRMA Inspector.</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

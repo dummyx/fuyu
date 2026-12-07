@@ -1,0 +1,770 @@
+"""Real backbones around `higurashi-ai/Haru-4B` (Apple Silicon MLX + PyTorch + Mock).
+
+Haru-4B runs natively at 7.5 Hz (3,200 audio samples @ 24 kHz per 133.33 ms frame),
+summing {user_audio_latent_t, model_audio_latent_{t-1}, model_text_{t-1}} into a
+single Qwen3.5-4B backbone position (`hidden_size = 2560`).
+
+Backends provided:
+1. `HaruMLXBackbone` (Recommended on Apple Silicon macOS):
+   Wraps official `haru_mlx` (`higurashi-ai/Haru`) on Apple Metal, capturing the
+   EXACT real 7.5 Hz hidden state `h_t` (2560-D), normalized `model_audio_latent` (64-D),
+   `user_audio_latent` (64-D), 24 kHz audio PCM, and detokenized text. Also provides
+   fast parallel prefill `extract_sequence_features()` for offline BEAT2 training prep.
+2. `Haru4BBackbone`: PyTorch wrapper for CUDA hosts with `higurashi-ai/Haru` (`haru`).
+3. `MockHaruBackbone`: Lightweight offline stand-in for headless CI tests.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+
+from fuyu.vrm.spec import HARU_FRAME_SAMPLES, HARU_SAMPLE_RATE
+
+DEFAULT_CHARACTER_CARD = (
+    "You are the person described below, talking with the other person by voice.\n"
+    "[Your Persona]\n"
+    "Fuyu is friendly, observant, and easygoing, speaking in a warm, natural conversational voice. "
+    "She reacts honestly to what the other person says, asks curious follow-up questions, and laughs easily.\n"
+    "[Your Name]\n"
+    "Fuyu\n"
+    "[Your Gender]\n"
+    "female\n"
+    "[Your Backchannels]\n"
+    "moderate\n"
+    "[Relationship]\n"
+    "Fuyu and the other person have just met and are having a relaxed voice chat.\n"
+    "[Situation]\n"
+    "The two are chatting naturally for the first time. Start by greeting each other, "
+    "listening attentively, and letting the conversation flow with questions and natural reactions."
+)
+
+
+def _load_official_haru_card(lang: str) -> dict[str, Any] | None:
+    try:
+        card_path = resources.files("haru_mlx") / "assets" / "cards" / f"{lang}.json"
+        data = json.loads(card_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data:
+            first = next(iter(data.values()))
+            if isinstance(first, dict):
+                return dict(first)
+    except Exception:
+        pass
+    return None
+
+
+def get_builtin_character_cards() -> dict[str, dict[str, str]]:
+    """Return multilingual character card presets formatted in Haru-4B's official card syntax."""
+    en_base = _load_official_haru_card("en") or {}
+    ja_base = _load_official_haru_card("ja") or {}
+    zh_base = _load_official_haru_card("zh") or {}
+    es_base = _load_official_haru_card("es") or {}
+
+    specs: list[tuple[str, str, str, dict[str, Any]]] = [
+        (
+            "fuyu_en",
+            "Fuyu (English · First-Time Chat)",
+            "en",
+            {
+                **en_base,
+                "name": "Fuyu",
+                "gender": "female",
+                "backchannel": "mid",
+                "relationship": en_base.get(
+                    "relationship", "Fuyu and the other person have never met before."
+                ).replace("Haru", "Fuyu"),
+                "situation": en_base.get(
+                    "situation",
+                    "The two are meeting for the first time and just chatting naturally, "
+                    "starting by introducing themselves with questions and quick reactions.",
+                ).replace("Haru", "Fuyu"),
+                "persona": en_base.get(
+                    "persona",
+                    "Friendly, observant, and emotionally expressive in real-time spoken dialogue.",
+                ).replace("Haru", "Fuyu"),
+            },
+        ),
+        (
+            "fuyu_ja",
+            "フユ (日本語 · 初対面トーク)",
+            "ja",
+            {
+                **ja_base,
+                "name": "フユ",
+                "gender": "female",
+                "backchannel": "mid",
+                "relationship": ja_base.get("relationship", "フユと相手は初対面。").replace(
+                    "ハル", "フユ"
+                ),
+                "situation": ja_base.get(
+                    "situation",
+                    "初対面で自由に雑談している。最初に自己紹介をしてから、質問や相槌を交えて自然に会話を続ける。",
+                ).replace("ハル", "フユ"),
+                "persona": ja_base.get(
+                    "persona",
+                    "明るく親しみやすく、相手の話に共感しながら自然にリアクションする話し相手。",
+                ).replace("ハル", "フユ"),
+            },
+        ),
+        (
+            "fuyu_zh",
+            "冬 (中文 · 初次聊天)",
+            "zh",
+            {
+                **zh_base,
+                "name": "冬",
+                "gender": "female",
+                "backchannel": "mid",
+                "relationship": zh_base.get("relationship", "冬和对方是第一次见面。").replace(
+                    "Haru", "冬"
+                ),
+                "situation": zh_base.get(
+                    "situation",
+                    "两个人初次见面，随意地聊天，先做个自我介绍，然后互相提问和自然接话。",
+                ).replace("Haru", "冬"),
+                "persona": zh_base.get(
+                    "persona",
+                    "温暖、细心、富有情感表现力的实时语音对话伙伴。",
+                ).replace("Haru", "冬"),
+            },
+        ),
+        (
+            "fuyu_es",
+            "Fuyu (Español · Charla Natural)",
+            "es",
+            {
+                **es_base,
+                "name": "Fuyu",
+                "gender": "female",
+                "backchannel": "mid",
+                "relationship": es_base.get(
+                    "relationship", "Fuyu y la otra persona acaban de conocerse."
+                ).replace("Haru", "Fuyu"),
+                "situation": es_base.get(
+                    "situation",
+                    "Están charlando por primera vez de forma relajada, presentándose y haciéndose preguntas.",
+                ).replace("Haru", "Fuyu"),
+                "persona": es_base.get(
+                    "persona",
+                    "Compañera de conversación amable, atenta y emocionalmente expresiva.",
+                ).replace("Haru", "Fuyu"),
+            },
+        ),
+        (
+            "fuyu_calm_en",
+            "Fuyu (English · Calm Mentor)",
+            "en",
+            {
+                "name": "Fuyu",
+                "persona": "Calm, thoughtful mentor who listens carefully, speaks at a steady pace, and explains ideas clearly without interrupting.",
+                "gender": "female",
+                "backchannel": "low",
+                "relationship": "Fuyu is a friendly mentor chatting one-on-one with the other person.",
+                "situation": "A relaxed voice conversation where the other person shares what they are working on and Fuyu listens, asks clarifying questions, and offers thoughtful feedback.",
+            },
+        ),
+    ]
+
+    templates: dict[str, Any] | None = None
+    render_fn = None
+    try:
+        from haru_mlx.prompt import card_templates, render_card
+
+        templates = card_templates().get("templates", {})
+        render_fn = render_card
+    except Exception:
+        templates = None
+
+    cards: dict[str, dict[str, str]] = {}
+    for card_id, label, lang, fields in specs:
+        if templates is not None and render_fn is not None and lang in templates:
+            prompt = render_fn(fields, templates[lang])
+        else:
+            prompt = (
+                "You are the person described below, talking with the other person by voice.\n"
+                f"[Your Persona]\n{fields['persona']}\n"
+                f"[Your Name]\n{fields['name']}"
+            )
+        cards[card_id] = {"id": card_id, "label": label, "lang": lang, "prompt": prompt}
+    return cards
+
+
+def get_character_card_for_lang(lang: str) -> str:
+    """Return the official Haru character card prompt matching a 2-letter language tag."""
+    cards = get_builtin_character_cards()
+    key = f"fuyu_{lang.lower()[:2]}"
+    if key in cards:
+        return cards[key]["prompt"]
+    return DEFAULT_CHARACTER_CARD
+
+
+@dataclass
+class HaruStepOutput:
+    """Outputs produced by one 7.5 Hz (`133.33 ms`) Haru duplex step."""
+
+    hidden_state: torch.Tensor  # (B, hidden_size=2560) float32
+    model_audio_latent: torch.Tensor  # (B, 64) float32 (scaled latent space)
+    model_audio_pcm: torch.Tensor  # (B, 3200) float32 in [-1, 1]
+    user_audio_latent: torch.Tensor  # (B, 64) float32
+    text_delta: str
+    is_model_speaking: bool
+    is_user_speaking: bool
+    compute_ms: float = 0.0
+
+
+class HaruBackboneBase(nn.Module):
+    """Abstract interface for a 7.5 Hz full-duplex Haru backbone."""
+
+    hidden_size: int = 2560
+    audio_latent_dim: int = 64
+
+    def reset_state(self, batch_size: int = 1, device: torch.device | str = "cpu") -> Any:
+        raise NotImplementedError
+
+    def step(
+        self,
+        user_audio_pcm: torch.Tensor,
+        state: Any,
+        system_prompt: str | None = None,
+    ) -> tuple[HaruStepOutput, Any]:
+        raise NotImplementedError
+
+
+class HaruMLXBackbone(HaruBackboneBase):
+    """Real Apple Silicon MLX backend for `higurashi-ai/Haru-4B` via `haru_mlx`.
+
+    Runs directly on Apple Metal (e.g. ~30 ms/frame on M5 Max — >4x faster than 7.5 Hz)
+    and exposes the real Qwen3.5-4B 2560-D hidden state `h_t` at every tick without
+    altering Haru's speech/text generation.
+    """
+
+    def __init__(
+        self,
+        repo_or_path: str = "higurashi-ai/Haru-4B",
+        quantize: int | None = None,
+        system_prompt: str = DEFAULT_CHARACTER_CARD,
+        reference_audio_path: str | Path | None = None,
+        speak_first: bool = False,
+        guidance_scale: float = 1.5,
+        temperature: float = 0.7,
+        eop_bias: float = 0.0,
+    ) -> None:
+        super().__init__()
+        try:
+            import haru_mlx
+            import mlx.core as mx
+        except ImportError as exc:
+            raise ImportError(
+                "HaruMLXBackbone requires `mlx` and `haru-speech-mlx` "
+                "(install `third_party/Haru/haru_mlx` into your venv)."
+            ) from exc
+
+        self._haru_mlx = haru_mlx
+        self._mx = mx
+        self.repo_or_path = repo_or_path
+        self.system_prompt = system_prompt
+        self.speak_first = speak_first
+        self.guidance_scale = guidance_scale
+        self.temperature = temperature
+        self.eop_bias = eop_bias
+
+        self.mlx_model = haru_mlx.load_model(repo_or_path, quantize=quantize)
+        self.hidden_size = int(self.mlx_model.config.lm["hidden_size"])
+        self.audio_latent_dim = int(self.mlx_model.config.latent_dim)
+
+        self.reference_pcm: np.ndarray | None = None
+        if reference_audio_path is not None and Path(reference_audio_path).exists():
+            from haru_mlx.audio import load_audio, prepare_reference
+
+            self.reference_pcm = prepare_reference(load_audio(str(reference_audio_path)))
+
+    def _make_instrumented_session(self, system_prompt: str | None = None) -> Any:
+        """Build a `DuplexSession` subclass that captures real `hidden` & latents at every step."""
+        haru_mlx = self._haru_mlx
+        mx = self._mx
+        parent_cls = haru_mlx.DuplexSession
+
+        class _InstrumentedDuplexSession(parent_cls):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.last_hidden_np: np.ndarray | None = None
+                self.last_model_latent_np: np.ndarray | None = None
+                self.last_user_latent_np: np.ndarray | None = None
+                self._pending_user_latent: Any = None
+
+            def step(self, user_audio: np.ndarray | None = None):
+                if self._latent is None:
+                    raise RuntimeError("call start() first")
+                import time
+
+                started = time.perf_counter()
+                model = self.model
+                if user_audio is not None:
+                    audio = np.asarray(user_audio, dtype=np.float32).reshape(-1)
+                    if audio.shape[0] != self.frame_samples:
+                        raise ValueError(
+                            f"a user frame is {self.frame_samples} samples, got {audio.shape[0]}"
+                        )
+                    self._codec.feed(mx.array(audio))
+                user_latent = model.codec.sample(self._codec.pop(), self._next_key())
+                self._pending_user_latent = model.scale_latents(user_latent[:, -1])
+                embeddings = model.embed(self._token[None], self._latent[None], user_latent)
+                hidden = model(embeddings, self._cache)[:, -1]
+                return self._emit(hidden, started)
+
+            def _emit(self, hidden: Any, started: float):
+                frame = super()._emit(hidden, started)
+                h_f32 = hidden.astype(mx.float32)
+                m_scaled = self.model.scale_latents(self._latent)
+                if self._pending_user_latent is not None:
+                    u_scaled = self._pending_user_latent
+                    mx.eval(h_f32, m_scaled, u_scaled)
+                    self.last_user_latent_np = np.array(u_scaled, dtype=np.float32)
+                    self._pending_user_latent = None
+                else:
+                    mx.eval(h_f32, m_scaled)
+                    if self.last_user_latent_np is None:
+                        self.last_user_latent_np = np.zeros(
+                            (1, self.model.config.latent_dim), dtype=np.float32
+                        )
+                self.last_hidden_np = np.array(h_f32, dtype=np.float32)  # (1, 2560)
+                self.last_model_latent_np = np.array(m_scaled, dtype=np.float32)  # (1, 64)
+                return frame
+
+        cfg = haru_mlx.DuplexConfig(
+            guidance_scale=self.guidance_scale,
+            temperature=self.temperature,
+            speak_first=self.speak_first,
+            eop_bias=self.eop_bias,
+        )
+        return _InstrumentedDuplexSession(
+            self.mlx_model,
+            system_prompt=system_prompt if system_prompt is not None else self.system_prompt,
+            reference=self.reference_pcm,
+            config=cfg,
+        )
+
+    def reset_state(self, batch_size: int = 1, device: torch.device | str = "cpu") -> dict:
+        if batch_size != 1:
+            raise ValueError("HaruMLXBackbone live streaming supports batch_size=1.")
+        return {
+            "session": None,
+            "started": False,
+            "device": torch.device(device),
+            "step": 0,
+        }
+
+    def step(
+        self,
+        user_audio_pcm: torch.Tensor,
+        state: dict,
+        system_prompt: str | None = None,
+    ) -> tuple[HaruStepOutput, dict]:
+        if user_audio_pcm.ndim == 2:
+            user_np = user_audio_pcm[0].detach().cpu().numpy().astype(np.float32)
+        else:
+            user_np = user_audio_pcm.detach().cpu().numpy().astype(np.float32)
+        if user_np.shape[0] != HARU_FRAME_SAMPLES:
+            if user_np.shape[0] < HARU_FRAME_SAMPLES:
+                user_np = np.pad(user_np, (0, HARU_FRAME_SAMPLES - user_np.shape[0]))
+            else:
+                user_np = user_np[:HARU_FRAME_SAMPLES]
+
+        user_rms = float(np.sqrt(np.mean(user_np**2) + 1e-12))
+
+        session = state["session"]
+        if session is None:
+            session = self._make_instrumented_session(system_prompt=system_prompt)
+            frame = session.start()
+            state["session"] = session
+            state["started"] = True
+        else:
+            frame = session.step(user_np)
+
+        target_dev = state.get("device", torch.device("cpu"))
+        hidden_t = torch.from_numpy(session.last_hidden_np).to(target_dev)  # (1, 2560)
+        model_lat_t = torch.from_numpy(session.last_model_latent_np).to(target_dev)  # (1, 64)
+        user_lat_t = torch.from_numpy(session.last_user_latent_np).to(target_dev)  # (1, 64)
+        model_pcm_t = torch.from_numpy(frame.audio).unsqueeze(0).to(target_dev)  # (1, 3200)
+
+        model_rms = float(np.sqrt(np.mean(frame.audio**2) + 1e-12))
+        next_state = {
+            "session": session,
+            "started": True,
+            "device": target_dev,
+            "step": state["step"] + 1,
+        }
+
+        return (
+            HaruStepOutput(
+                hidden_state=hidden_t,
+                model_audio_latent=model_lat_t,
+                model_audio_pcm=model_pcm_t,
+                user_audio_latent=user_lat_t,
+                text_delta=frame.text,
+                is_model_speaking=model_rms > 0.012 or bool(frame.text.strip()),
+                is_user_speaking=user_rms > 0.015,
+                compute_ms=frame.seconds * 1000.0,
+            ),
+            next_state,
+        )
+
+    def extract_text_embedding(self, text: str, max_tokens: int = 128) -> np.ndarray:
+        """Fast single-pass frozen `Haru-4B` LM hidden state for a text caption (no audio codec).
+
+        Returns `(hidden_size,)` float16 vector representing the caption's final-token LM state.
+        """
+        mx = self._mx
+        model = self.mlx_model
+        clean = (text or "").strip() or "standing naturally"
+        prompt_str = f"<|im_start|>user\n{clean}<|im_end|>\n"
+        ids = model.tokenizer.encode(prompt_str, add_special_tokens=False).ids
+        if not ids:
+            ids = [model.config.pad_token_id]
+        if len(ids) > max_tokens:
+            ids = ids[:max_tokens]
+        tok_arr = mx.array([ids], dtype=mx.int32)
+        cache = model.new_cache()
+        emb = model.lm.embed_tokens(tok_arr)
+        h = model(emb, cache)[0, -1].astype(mx.float16)
+        mx.eval(h)
+        return np.array(h, dtype=np.float16)
+
+    def extract_sequence_features(
+        self,
+        audio_24k: np.ndarray,
+        role: str = "model",
+        system_prompt: str = DEFAULT_CHARACTER_CARD,
+        chunk_size: int = 512,
+        text_tokens: np.ndarray | None = None,
+        user_audio_24k: np.ndarray | None = None,
+        shift_causal: bool = True,
+        return_user_latent: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fast batched prefill extraction of real 7.5 Hz `Haru-4B` hidden states & audio latents.
+
+        Matches live `DuplexSession` exact causal framing when `shift_causal=True`:
+        - Tick `0` hidden state is the final hidden state of `build_prompt(...)` (`start()`).
+        - Tick `t >= 1` hidden state comes from feeding `(text[t-1], model_lat[t-1], user_lat[t-1])`
+          (`step()`), predicting frame `t`.
+        - Returned `audio_latents_np[t]` is `scale_latents(model_lat[t])` (silence for `role="user"`).
+        - When `return_user_latent=True`, also returns `scale_latents(user_lat[t])`.
+        """
+        mx = self._mx
+        from haru_mlx.prompt import build_prompt, silence_latent
+
+        model = self.mlx_model
+        cfg = model.config
+        pcm = np.asarray(audio_24k, dtype=np.float32).reshape(-1)
+        num_ticks = pcm.shape[0] // HARU_FRAME_SAMPLES
+        if num_ticks == 0:
+            empty_h = np.zeros((0, self.hidden_size), dtype=np.float32)
+            empty_a = np.zeros((0, self.audio_latent_dim), dtype=np.float32)
+            if return_user_latent:
+                return empty_h, empty_a, empty_a.copy()
+            return empty_h, empty_a
+        pcm = pcm[: num_ticks * HARU_FRAME_SAMPLES]
+
+        # 1. Encode audio through Haru's causal VibeVoice acoustic codec -> (T_7.5, 64) raw latents
+        mean_lat = model.codec.encode(mx.array(pcm))
+        mx.eval(mean_lat)
+        raw_latents = mean_lat[0, :num_ticks, :]  # (T_7.5, 64)
+
+        sil = mx.broadcast_to(
+            silence_latent(model.codec)[None, :], (num_ticks, self.audio_latent_dim)
+        )
+        if role == "duplex" and user_audio_24k is not None:
+            u_pcm = np.asarray(user_audio_24k, dtype=np.float32).reshape(-1)
+            need = num_ticks * HARU_FRAME_SAMPLES
+            if u_pcm.shape[0] < need:
+                u_pcm = np.pad(u_pcm, (0, need - u_pcm.shape[0]))
+            else:
+                u_pcm = u_pcm[:need]
+            u_mean = model.codec.encode(mx.array(u_pcm))
+            mx.eval(u_mean)
+            model_lat = raw_latents
+            user_lat = u_mean[0, :num_ticks, :]
+        elif role == "model":
+            model_lat = raw_latents
+            user_lat = sil
+        else:
+            model_lat = sil
+            user_lat = raw_latents
+
+        scaled_model_latents = model.scale_latents(model_lat)
+        if return_user_latent:
+            scaled_user_latents = model.scale_latents(user_lat)
+            mx.eval(scaled_model_latents, scaled_user_latents)
+            user_latents_np = np.array(scaled_user_latents, dtype=np.float32)
+        else:
+            mx.eval(scaled_model_latents)
+            user_latents_np = None
+        audio_latents_np = np.array(scaled_model_latents, dtype=np.float32)
+
+        # 2. Prefill official Haru prompt (character card + optional speak_first grid) into fresh cache
+        cache = model.new_cache()
+        prompt = build_prompt(
+            cfg,
+            model.codec,
+            model.tokenizer,
+            system_prompt=system_prompt,
+            reference=None,
+            speak_first=(role in ("model", "duplex")),
+            key=mx.random.key(0),
+        )
+        n_prompt = prompt.length
+        last_prompt_hidden: np.ndarray | None = None
+        for s in range(0, n_prompt, chunk_size):
+            e = min(n_prompt, s + chunk_size)
+            span = slice(s, e)
+            p_emb = model.embed(
+                prompt.tokens[None, span],
+                prompt.model_latents[None, span],
+                prompt.user_latents[None, span],
+                prompt.model_mask[None, span],
+                prompt.user_mask[None, span],
+            )
+            p_h = model(p_emb, cache)[:, -1].astype(mx.float32)
+            mx.eval(p_h, [arr for layer in cache for arr in layer.arrays()])
+            last_prompt_hidden = np.array(p_h, dtype=np.float32)  # (1, 2560)
+
+        # 3. Prepare aligned 7.5 Hz text token stream
+        if text_tokens is not None:
+            tok_np = np.asarray(text_tokens, dtype=np.int32).reshape(-1)
+            if tok_np.shape[0] < num_ticks:
+                tok_np = np.pad(
+                    tok_np, (0, num_ticks - tok_np.shape[0]), constant_values=cfg.pad_token_id
+                )
+            else:
+                tok_np = tok_np[:num_ticks]
+            tokens = mx.array(tok_np, dtype=mx.int32)
+        else:
+            tokens = mx.full((num_ticks,), cfg.pad_token_id, dtype=mx.int32)
+
+        # 4. Feed aligned 7.5 Hz frames in parallel chunks through Qwen3.5-4B backbone
+        hidden_chunks: list[np.ndarray] = []
+        if shift_causal:
+            assert last_prompt_hidden is not None
+            hidden_chunks.append(last_prompt_hidden)
+            feed_len = num_ticks - 1
+        else:
+            feed_len = num_ticks
+
+        for s in range(0, feed_len, chunk_size):
+            e = min(feed_len, s + chunk_size)
+            emb = model.embed(
+                tokens[None, s:e],
+                model_lat[None, s:e],
+                user_lat[None, s:e],
+            )
+            h_chunk = model(emb, cache)[0].astype(mx.float32)  # (chunk, 2560)
+            mx.eval(h_chunk, [arr for layer in cache for arr in layer.arrays()])
+            hidden_chunks.append(np.array(h_chunk, dtype=np.float32))
+
+        mx.clear_cache()
+        hidden_np = np.concatenate(hidden_chunks, axis=0)
+        if return_user_latent:
+            assert user_latents_np is not None
+            return hidden_np, audio_latents_np, user_latents_np
+        return hidden_np, audio_latents_np
+
+
+class Haru4BBackbone(HaruBackboneBase):
+    """PyTorch CUDA adapter for `higurashi-ai/Haru-4B` (wraps official `haru` package)."""
+
+    def __init__(
+        self,
+        repo_id: str = "higurashi-ai/Haru-4B",
+        system_prompt: str = DEFAULT_CHARACTER_CARD,
+        freeze: bool = True,
+    ) -> None:
+        super().__init__()
+        try:
+            from haru import DuplexSession, HaruModel
+        except ImportError as exc:
+            raise ImportError(
+                "PyTorch Haru4BBackbone requires `haru` from `third_party/Haru/haru` "
+                "(on Apple Silicon macOS, use `HaruMLXBackbone` instead)."
+            ) from exc
+
+        self._session_cls = DuplexSession
+        self.repo_id = repo_id
+        self.system_prompt = system_prompt
+        self.model = HaruModel.from_pretrained(repo_id)
+        self.hidden_size = int(getattr(self.model.config, "hidden_size", 2560))
+        self.audio_latent_dim = int(getattr(self.model.config, "latent_dim", 64))
+        if freeze:
+            for p in self.model.parameters():
+                p.requires_grad = False
+            self.model.eval()
+
+    def reset_state(self, batch_size: int = 1, device: torch.device | str = "cpu") -> dict:
+        return {"session": None, "device": torch.device(device), "step": 0}
+
+    @torch.no_grad()
+    def step(
+        self,
+        user_audio_pcm: torch.Tensor,
+        state: dict,
+        system_prompt: str | None = None,
+    ) -> tuple[HaruStepOutput, dict]:
+        user_np = user_audio_pcm.reshape(-1).detach().cpu().numpy().astype(np.float32)
+        user_rms = float(np.sqrt(np.mean(user_np**2) + 1e-12))
+        session = state["session"]
+        if session is None:
+            session = self._session_cls(
+                self.model, system_prompt=system_prompt or self.system_prompt
+            )
+            frame = session.start()
+            state["session"] = session
+        else:
+            frame = session.step(user_np)
+
+        dev = state["device"]
+        audio_np = np.asarray(frame.audio, dtype=np.float32).reshape(-1)
+        model_rms = float(np.sqrt(np.mean(audio_np**2) + 1e-12))
+        hidden = getattr(frame, "hidden", None)
+        hidden_t = (
+            torch.as_tensor(hidden, dtype=torch.float32, device=dev).reshape(1, self.hidden_size)
+            if hidden is not None
+            else torch.zeros(1, self.hidden_size, device=dev)
+        )
+        return (
+            HaruStepOutput(
+                hidden_state=hidden_t,
+                model_audio_latent=torch.zeros(1, self.audio_latent_dim, device=dev),
+                model_audio_pcm=torch.from_numpy(audio_np).unsqueeze(0).to(dev),
+                user_audio_latent=torch.zeros(1, self.audio_latent_dim, device=dev),
+                text_delta=str(frame.text),
+                is_model_speaking=model_rms > 0.012,
+                is_user_speaking=user_rms > 0.015,
+            ),
+            {"session": session, "device": dev, "step": state["step"] + 1},
+        )
+
+
+class MockHaruBackbone(HaruBackboneBase):
+    """Fast offline 7.5 Hz full-duplex stand-in for headless CI & unit tests."""
+
+    def __init__(
+        self,
+        hidden_size: int = 2560,
+        audio_latent_dim: int = 64,
+        vad_threshold: float = 0.015,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.audio_latent_dim = audio_latent_dim
+        self.vad_threshold = vad_threshold
+
+        self.user_proj = nn.Linear(16, hidden_size, bias=False)
+        self.state_gru = nn.GRUCell(hidden_size, hidden_size)
+        self.latent_proj = nn.Linear(hidden_size, audio_latent_dim, bias=False)
+        self._demo_words = [
+            "Oh,", " that's", " really", " interesting!", " Tell", " me", " more", " about", " it.",
+        ]
+
+    def reset_state(self, batch_size: int = 1, device: torch.device | str = "cpu") -> dict:
+        return {
+            "h": torch.zeros(batch_size, self.hidden_size, device=device),
+            "step": 0,
+            "silence_ticks": 0,
+            "speak_ticks_remaining": 0,
+            "word_idx": 0,
+            "phase": 0.0,
+        }
+
+    def _extract_audio_summary(self, pcm: torch.Tensor) -> torch.Tensor:
+        bsz = pcm.shape[0]
+        chunks = pcm.reshape(bsz, 16, -1)
+        return torch.sqrt(torch.mean(chunks**2, dim=-1) + 1e-8)
+
+    def step(
+        self,
+        user_audio_pcm: torch.Tensor,
+        state: dict,
+        system_prompt: str | None = None,
+    ) -> tuple[HaruStepOutput, dict]:
+        if user_audio_pcm.ndim == 1:
+            user_audio_pcm = user_audio_pcm.unsqueeze(0)
+        bsz, n_samples = user_audio_pcm.shape
+        device = user_audio_pcm.device
+
+        user_rms = float(torch.sqrt(torch.mean(user_audio_pcm**2) + 1e-12).item())
+        user_speaking = user_rms > self.vad_threshold
+
+        silence_ticks = state["silence_ticks"]
+        speak_rem = state["speak_ticks_remaining"]
+        word_idx = state["word_idx"]
+        step_idx = state["step"]
+
+        if user_speaking:
+            silence_ticks = 0
+            if speak_rem > 0:
+                speak_rem = 0
+        else:
+            silence_ticks += 1
+            if silence_ticks == 4 and speak_rem == 0 and step_idx > 4:
+                speak_rem = 14
+
+        model_speaking = speak_rem > 0
+        text_delta = ""
+        if model_speaking:
+            if speak_rem % 2 == 0:
+                text_delta = self._demo_words[word_idx % len(self._demo_words)]
+                word_idx += 1
+            speak_rem -= 1
+
+        feat = self._extract_audio_summary(user_audio_pcm)
+        proj = self.user_proj(feat)
+        if model_speaking:
+            proj = proj + 0.15
+        h_prev = state["h"].to(device)
+        h_next = self.state_gru(proj, h_prev)
+
+        user_latent = self.latent_proj(proj)
+        model_latent = self.latent_proj(h_next) if model_speaking else torch.zeros_like(user_latent)
+
+        phase = state["phase"]
+        if model_speaking:
+            t = torch.arange(n_samples, device=device, dtype=torch.float32) / HARU_SAMPLE_RATE
+            f0 = 195.0 + 25.0 * math.sin(step_idx * 0.45)
+            f1 = 550.0 + 220.0 * math.sin(step_idx * 0.9)
+            env = 0.18 * (0.65 + 0.35 * torch.sin(2.0 * math.pi * 4.0 * t))
+            wave = env * (
+                0.6 * torch.sin(2.0 * math.pi * f0 * t + phase)
+                + 0.4 * torch.sin(2.0 * math.pi * f1 * t)
+            )
+            model_pcm = wave.unsqueeze(0).expand(bsz, -1).clone()
+            phase = (phase + 2.0 * math.pi * f0 * (n_samples / HARU_SAMPLE_RATE)) % (2.0 * math.pi)
+        else:
+            model_pcm = torch.zeros(bsz, HARU_FRAME_SAMPLES, device=device, dtype=torch.float32)
+
+        next_state = {
+            "h": h_next.detach(),
+            "step": step_idx + 1,
+            "silence_ticks": silence_ticks,
+            "speak_ticks_remaining": speak_rem,
+            "word_idx": word_idx,
+            "phase": phase,
+        }
+        return (
+            HaruStepOutput(
+                hidden_state=h_next,
+                model_audio_latent=model_latent,
+                model_audio_pcm=model_pcm,
+                user_audio_latent=user_latent,
+                text_delta=text_delta,
+                is_model_speaking=model_speaking,
+                is_user_speaking=user_speaking,
+            ),
+            next_state,
+        )
