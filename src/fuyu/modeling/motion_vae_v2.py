@@ -26,7 +26,64 @@ from fuyu.modeling.motion_vae import (
     MotionVAEOutput,
 )
 from fuyu.vrm.kinematics import forward_kinematics, rot6d_to_matrix, unpack_motion_vector
-from fuyu.vrm.spec import VRM_FRAME_RATE_HZ, VRM_SUBFRAMES_PER_TICK, get_vrm_profile
+from fuyu.vrm.spec import VRM_FRAME_RATE_HZ, VRM_SUBFRAMES_PER_TICK, VRMProfile, get_vrm_profile
+
+
+def sanitize_motion_window(
+    motion_30hz: torch.Tensor,
+    profile: VRMProfile,
+    max_hips_m: float = 0.65,
+    max_step_m: float = 0.25,
+) -> torch.Tensor:
+    """Repair 1-frame hips tracking teleport spikes and center wide walking offsets.
+
+    - Leaves clean standing conversational clips (e.g. BEAT2 with |hips| <= 0.35 m and smooth steps)
+      bit-for-bit unchanged.
+    - Repairs single/multi-frame teleport jumps (||hips[t] - hips[t-1]|| > max_step_m = 7.5 m/s)
+      such as SMPL-H monocular depth spikes in Seamless Interaction.
+    - Centers walking windows whose median XZ exceeds 0.35 m and clamps hips XYZ to ±max_hips_m.
+    """
+    if not profile.include_hips_position:
+        return motion_30hz
+    squeeze = motion_30hz.ndim == 2
+    x = motion_30hz.unsqueeze(0).clone() if squeeze else motion_30hz.clone()
+    lo = profile.num_bones * 6
+    hi = lo + 3
+    hips = x[:, :, lo:hi]  # (B, T, 3)
+    bsz, t_len, _ = hips.shape
+
+    if t_len >= 2:
+        med = hips.median(dim=1, keepdim=True).values  # (B, 1, 3)
+        # Guard frame 0 against an initial spike relative to window median
+        bad0 = torch.linalg.norm(hips[:, 0:1, :] - med, dim=-1, keepdim=True) > max_hips_m
+        if bad0.any():
+            hips[:, 0:1, :] = torch.where(bad0, med, hips[:, 0:1, :])
+
+        # Vectorized spike detection; only loop when a batch actually contains a teleport step
+        step_dist = torch.linalg.norm(hips[:, 1:, :] - hips[:, :-1, :], dim=-1)  # (B, T-1)
+        if bool((step_dist > max_step_m).any().item()):
+            for b in range(bsz):
+                if not bool((step_dist[b] > max_step_m).any().item()):
+                    continue
+                for t in range(1, t_len):
+                    if float(torch.linalg.norm(hips[b, t] - hips[b, t - 1]).item()) > max_step_m:
+                        # Interpolate if next frame is clean relative to t-1, else carry forward
+                        if t + 1 < t_len and float(
+                            torch.linalg.norm(hips[b, t + 1] - hips[b, t - 1]).item()
+                        ) <= 2.0 * max_step_m:
+                            hips[b, t] = 0.5 * (hips[b, t - 1] + hips[b, t + 1])
+                        else:
+                            hips[b, t] = hips[b, t - 1]
+
+    # Center wide walking XZ offsets (leave standing clips with |med_xz| <= 0.35 m untouched)
+    med_xz = hips[:, :, [0, 2]].median(dim=1, keepdim=True).values  # (B, 1, 2)
+    far_mask = torch.linalg.norm(med_xz, dim=-1, keepdim=True) > 0.35
+    if far_mask.any():
+        hips[:, :, [0, 2]] = torch.where(far_mask, hips[:, :, [0, 2]] - med_xz, hips[:, :, [0, 2]])
+
+    hips.clamp_(-max_hips_m, max_hips_m)
+    x[:, :, lo:hi] = hips
+    return x.squeeze(0) if squeeze else x
 
 
 @dataclass
@@ -150,14 +207,14 @@ class CausalFaceVAE(nn.Module):
 
 
 class FactoredCausalVRMVAE(nn.Module):
-    """Factored Causal 30 Hz VRM Body (`full_body_52`, 64-D) + Face (`27-D`, 16-D) VAE."""
+    """Factored Causal 30 Hz VRM Body (`full_body_52`, 96-D) + Face (`27-D`, 16-D) VAE."""
 
     def __init__(
         self,
         profile_name: str = "full_body_52",
-        body_latent_dim: int = 64,
+        body_latent_dim: int = 96,
         face_latent_dim: int = 16,
-        body_hidden_dim: int = 640,
+        body_hidden_dim: int = 768,
         body_res_blocks: int = 4,
         face_dim: int = FACE_FEATURE_DIM,
         face_hidden_dim: int = 192,
@@ -278,17 +335,18 @@ class FactoredVAELoss(nn.Module):
     def __init__(
         self,
         profile_name: str = "full_body_52",
-        w_rot6d: float = 3.5,
-        w_hips_pos: float = 2.0,
-        w_fk: float = 4.5,
+        w_rot6d: float = 5.0,
+        w_hips_pos: float = 2.5,
+        w_fk: float = 6.0,
         w_vel: float = 0.4,
         w_acc: float = 0.25,
         w_jerk: float = 0.15,
-        w_rot_vel: float = 0.20,
-        w_kl: float = 5e-5,
+        w_rot_vel: float = 0.25,
+        w_kl: float = 1e-5,
         w_foot_skate: float = 0.4,
         w_face: float = 1.5,
         w_face_vel: float = 0.25,
+        max_gt_joint_speed_mps: float = 8.0,
     ) -> None:
         super().__init__()
         self.profile = get_vrm_profile(profile_name)
@@ -307,6 +365,7 @@ class FactoredVAELoss(nn.Module):
         self.w_foot_skate = w_foot_skate
         self.w_face = w_face
         self.w_face_vel = w_face_vel
+        self.max_gt_joint_speed_mps = max_gt_joint_speed_mps
         self._has_feet = "leftFoot" in self.profile.bones and "rightFoot" in self.profile.bones
         self._lf_idx = self.profile.bone_index("leftFoot") if self._has_feet else -1
         self._rf_idx = self.profile.bone_index("rightFoot") if self._has_feet else -1
@@ -329,34 +388,108 @@ class FactoredVAELoss(nn.Module):
         # Run all geometric, FK, BCE, and KL math strictly in fp32 for bf16 AMP safety
         dev_type = target_motion_30hz.device.type
         with torch.amp.autocast(device_type=dev_type, enabled=False):
-            body_out_f32 = MotionVAEOutput(
-                recon_motion=out.body_out.recon_motion.float(),
-                z=out.body_out.z.float(),
-                mu=out.body_out.mu.float(),
-                logvar=out.body_out.logvar.float(),
+            pred_mot = out.body_out.recon_motion.float()
+            tgt_mot = target_motion_30hz.float()
+            pred_r6, pred_hips, pred_fc = unpack_motion_vector(pred_mot, self.profile)
+            tgt_r6, tgt_hips, tgt_fc = unpack_motion_vector(tgt_mot, self.profile)
+
+            jw = self.body_loss.joint_weights
+            loss_rot6d = (F.smooth_l1_loss(pred_r6, tgt_r6, beta=0.05, reduction="none") * jw).mean()
+
+            pred_mat = rot6d_to_matrix(pred_r6)
+            tgt_mat = rot6d_to_matrix(tgt_r6)
+            pred_j = forward_kinematics(pred_mat, self.profile, hips_delta_pos=pred_hips)
+            tgt_j = forward_kinematics(tgt_mat, self.profile, hips_delta_pos=tgt_hips)
+            loss_fk = (
+                F.smooth_l1_loss(pred_j.contiguous(), tgt_j.contiguous(), beta=0.03, reduction="none") * jw
+            ).mean()
+
+            # Mask out extreme tracking-glitch frames (GT max joint speed > max_gt_joint_speed_mps)
+            pred_vel = ((pred_j[:, 1:] - pred_j[:, :-1]) * VRM_FRAME_RATE_HZ).contiguous()
+            tgt_vel = ((tgt_j[:, 1:] - tgt_j[:, :-1]) * VRM_FRAME_RATE_HZ).contiguous()
+            gt_step_max_spd = torch.linalg.norm(tgt_vel, dim=-1).amax(dim=-1)  # (B, T-1)
+            valid_v = (gt_step_max_spd <= self.max_gt_joint_speed_mps).float()  # (B, T-1)
+            valid_v_4 = valid_v[:, :, None, None]
+
+            rv_err = F.smooth_l1_loss(
+                ((pred_r6[:, 1:] - pred_r6[:, :-1]) * 10.0).contiguous(),
+                ((tgt_r6[:, 1:] - tgt_r6[:, :-1]) * 10.0).contiguous(),
+                beta=0.1,
+                reduction="none",
             )
-            self.body_loss.w_kl = self.w_kl_base * kl_scale
-            losses = self.body_loss(body_out_f32, target_motion_30hz.float())
-            total = losses["vae_total"]
+            loss_rot_vel = (rv_err * valid_v_4).sum() / (valid_v_4.sum() * rv_err.shape[2] * rv_err.shape[3]).clamp(min=1.0)
+
+            bw_vel = self.body_loss._boundary_weights(pred_vel.shape[1], (3,), pred_vel.device)
+            vel_w = jw * bw_vel * valid_v_4
+            loss_vel = (
+                F.smooth_l1_loss(pred_vel, tgt_vel, beta=0.1, reduction="none") * vel_w
+            ).sum() / (vel_w.sum() * 3.0).clamp(min=1.0)
+
+            pred_acc = ((pred_vel[:, 1:] - pred_vel[:, :-1]) * 3.0).contiguous()
+            tgt_acc = ((tgt_vel[:, 1:] - tgt_vel[:, :-1]) * 3.0).contiguous()
+            valid_a = (valid_v[:, 1:] * valid_v[:, :-1])[:, :, None, None]
+            bw_acc = self.body_loss._boundary_weights(pred_acc.shape[1], (2, 3), pred_acc.device)
+            acc_w = jw * bw_acc * valid_a
+            loss_acc = (
+                F.smooth_l1_loss(pred_acc, tgt_acc, beta=0.2, reduction="none") * acc_w
+            ).sum() / (acc_w.sum() * 3.0).clamp(min=1.0)
+
+            if pred_acc.shape[1] >= 2:
+                pred_jerk = ((pred_acc[:, 1:] - pred_acc[:, :-1]) * 0.3).contiguous()
+                tgt_jerk = ((tgt_acc[:, 1:] - tgt_acc[:, :-1]) * 0.3).contiguous()
+                valid_j = valid_a[:, 1:] * valid_a[:, :-1]
+                jrk_w = jw * valid_j
+                loss_jerk = (
+                    F.smooth_l1_loss(pred_jerk, tgt_jerk, beta=0.2, reduction="none") * jrk_w
+                ).sum() / (jrk_w.sum() * 3.0).clamp(min=1.0)
+            else:
+                loss_jerk = torch.zeros((), device=pred_j.device, dtype=pred_j.dtype)
+
+            b_mu = out.body_out.mu.float()
+            b_lv = out.body_out.logvar.float()
+            loss_kl = -0.5 * torch.mean(1.0 + b_lv - b_mu.pow(2) - b_lv.exp())
+
+            bl = self.body_loss
+            total = (
+                bl.w_rot6d * loss_rot6d
+                + bl.w_rot_vel * loss_rot_vel
+                + bl.w_fk * loss_fk
+                + bl.w_vel * loss_vel
+                + bl.w_acc * loss_acc
+                + bl.w_jerk * loss_jerk
+                + (self.w_kl_base * kl_scale) * loss_kl
+            )
+            losses: dict[str, torch.Tensor] = {
+                "vae_rot6d": loss_rot6d,
+                "vae_rot_vel": loss_rot_vel,
+                "vae_fk": loss_fk,
+                "vae_vel": loss_vel,
+                "vae_acc": loss_acc,
+                "vae_jerk": loss_jerk,
+                "vae_kl": loss_kl,
+            }
+
+            if pred_hips is not None and tgt_hips is not None:
+                loss_hips = F.smooth_l1_loss(pred_hips, tgt_hips, beta=0.05)
+                total = total + bl.w_hips_pos * loss_hips
+                losses["vae_hips"] = loss_hips
+
+            if pred_fc is not None and tgt_fc is not None:
+                loss_fc = F.binary_cross_entropy_with_logits(pred_fc, tgt_fc)
+                total = total + 0.5 * loss_fc
+                losses["vae_foot_contact"] = loss_fc
 
             # Foot-skate penalty on planted feet (full_body_52)
-            if self._has_feet and self.w_foot_skate > 0.0:
-                pred_r6, pred_hips, _ = unpack_motion_vector(body_out_f32.recon_motion, self.profile)
-                _, _, tgt_fc = unpack_motion_vector(target_motion_30hz.float(), self.profile)
-                if tgt_fc is not None:
-                    pred_j = forward_kinematics(
-                        rot6d_to_matrix(pred_r6), self.profile, hips_delta_pos=pred_hips
-                    )
-                    # Horizontal XZ foot velocity (m/s)
-                    lf_v = (pred_j[:, 1:, self._lf_idx, [0, 2]] - pred_j[:, :-1, self._lf_idx, [0, 2]]) * VRM_FRAME_RATE_HZ
-                    rf_v = (pred_j[:, 1:, self._rf_idx, [0, 2]] - pred_j[:, :-1, self._rf_idx, [0, 2]]) * VRM_FRAME_RATE_HZ
-                    lf_mask = (tgt_fc[:, 1:, 0] > 0.5).float() * (tgt_fc[:, :-1, 0] > 0.5).float()
-                    rf_mask = (tgt_fc[:, 1:, 1] > 0.5).float() * (tgt_fc[:, :-1, 1] > 0.5).float()
-                    skate_l = (torch.linalg.norm(lf_v, dim=-1) * lf_mask).sum() / lf_mask.sum().clamp(min=1.0)
-                    skate_r = (torch.linalg.norm(rf_v, dim=-1) * rf_mask).sum() / rf_mask.sum().clamp(min=1.0)
-                    loss_skate = 0.5 * (skate_l + skate_r)
-                    total = total + self.w_foot_skate * loss_skate
-                    losses["vae_foot_skate"] = loss_skate
+            if self._has_feet and self.w_foot_skate > 0.0 and tgt_fc is not None:
+                lf_v = (pred_j[:, 1:, self._lf_idx, [0, 2]] - pred_j[:, :-1, self._lf_idx, [0, 2]]) * VRM_FRAME_RATE_HZ
+                rf_v = (pred_j[:, 1:, self._rf_idx, [0, 2]] - pred_j[:, :-1, self._rf_idx, [0, 2]]) * VRM_FRAME_RATE_HZ
+                lf_mask = (tgt_fc[:, 1:, 0] > 0.5).float() * (tgt_fc[:, :-1, 0] > 0.5).float() * valid_v
+                rf_mask = (tgt_fc[:, 1:, 1] > 0.5).float() * (tgt_fc[:, :-1, 1] > 0.5).float() * valid_v
+                skate_l = (torch.linalg.norm(lf_v, dim=-1) * lf_mask).sum() / lf_mask.sum().clamp(min=1.0)
+                skate_r = (torch.linalg.norm(rf_v, dim=-1) * rf_mask).sum() / rf_mask.sum().clamp(min=1.0)
+                loss_skate = 0.5 * (skate_l + skate_r)
+                total = total + self.w_foot_skate * loss_skate
+                losses["vae_foot_skate"] = loss_skate
 
             # Masked FaceVAE reconstruction + 30 Hz smoothness + KL
             pred_f = out.face_out.recon_face.float()

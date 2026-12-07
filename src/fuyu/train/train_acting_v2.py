@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 
 from fuyu.data.dataset import MultiSourceActingDataset, split_source_files
 from fuyu.modeling.action_chunk_dit import ActionChunkMeanFlowDiT, MotionTextContrastiveHead
-from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE
+from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE, sanitize_motion_window
 from fuyu.modeling.semantic_head import SemanticActingHead, SemanticActingLoss
 from fuyu.train.train_motion_vae import (
     ModelEMA,
@@ -86,7 +86,7 @@ def evaluate_acting_v2(
             h_seq = batch["haru_hidden"].to(device, non_blocking=True)
             cap_emb = batch["caption_emb"].to(device, non_blocking=True)
 
-            z_mu, _ = vae.encode(motion, face)  # (B, T, 80)
+            z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)  # (B, T, 80)
             t_idx = min(k_hist, z_mu.shape[1] - horizon)
             t_idx = max(0, t_idx)
             gt_chunk = z_mu[:, t_idx : t_idx + horizon, :]
@@ -141,7 +141,7 @@ def evaluate_acting_v2(
             aud_seq = batch["audio_latent"].to(device, non_blocking=True)
             uaud_seq = batch["user_audio_latent"].to(device, non_blocking=True)
 
-            z_mu, _ = vae.encode(motion, face)
+            z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)
             if z_mu.shape[1] < k_hist + horizon:
                 continue
             z_hist = z_mu[:, :k_hist, :]
@@ -390,7 +390,7 @@ def train_acting_v2(
             tgt_blink = batch["blink"].to(device, non_blocking=True)
 
             with torch.no_grad():
-                z_mu, _ = vae.encode(motion, face)  # (B, T, 80)
+                z_mu, _ = vae.encode(sanitize_motion_window(motion, vae.profile), face)  # (B, T, 80)
 
             # Random anchor tick t_a in [history_ticks, max_anchor]
             t_a = int(torch.randint(history_ticks, max_anchor + 1, (1,)).item())

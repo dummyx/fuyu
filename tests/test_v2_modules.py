@@ -18,7 +18,11 @@ from fuyu.modeling.action_chunk_dit import (
 )
 from fuyu.modeling.fuyu_for_acting import FuyuConfig, FuyuForDuplexActing
 from fuyu.modeling.lora_merge import merge_peft_lora_into_haru
-from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE, FactoredVAELoss
+from fuyu.modeling.motion_vae_v2 import (
+    FactoredCausalVRMVAE,
+    FactoredVAELoss,
+    sanitize_motion_window,
+)
 from fuyu.vrm.spec import ACT_TAG_TO_IDX, HARU_FRAME_SAMPLES, get_vrm_profile
 
 
@@ -136,8 +140,8 @@ def test_v2_checkpoint_roundtrip_and_idle_drift(tmp_path: Path) -> None:
     dit = ActionChunkMeanFlowDiT(
         hidden_size=2560,
         audio_latent_dim=64,
-        latent_dim=80,
-        body_latent_dim=64,
+        latent_dim=vae.total_latent_dim,
+        body_latent_dim=vae.body_latent_dim,
         chunk_horizon=8,
         history_ticks=4,
         d_model=64,
@@ -228,3 +232,21 @@ def test_feature_backbone_factory_validation() -> None:
 
     for fn in (prepare_beat2_dataset, prepare_motionx, prepare_seamless):
         assert "backend" in inspect.signature(fn).parameters
+
+
+def test_sanitize_motion_window_removes_teleport_spike_and_preserves_beat2() -> None:
+    prof = get_vrm_profile("full_body_52")
+    lo = prof.num_bones * 6
+    hi = lo + 3
+    # 1. Clean standing BEAT2-like motion (|hips| <= 0.25 m) must remain bit-for-bit identical
+    clean = torch.zeros(2, 20, prof.frame_dim)
+    clean[:, :, lo:hi] = torch.linspace(-0.2, 0.2, 20).view(1, 20, 1) * 0.5
+    out_clean = sanitize_motion_window(clean, prof)
+    assert torch.equal(out_clean, clean)
+
+    # 2. 4.2 m 1-frame SMPL-H tracking spike must be interpolated away
+    spiked = clean.clone()
+    spiked[0, 10, lo + 2] = 4.2
+    out_fixed = sanitize_motion_window(spiked, prof)
+    assert float(out_fixed[0, 10, lo + 2].abs().item()) < 0.25
+    assert torch.allclose(out_fixed[0, 10, lo:hi], 0.5 * (clean[0, 9, lo:hi] + clean[0, 11, lo:hi]), atol=1e-5)

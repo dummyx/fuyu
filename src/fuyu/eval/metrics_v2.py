@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader
 from fuyu.data.dataset import MultiSourceActingDataset, split_source_files
 from fuyu.modeling.action_chunk_dit import ActionChunkMeanFlowDiT, MotionTextContrastiveHead
 from fuyu.modeling.fuyu_for_acting import FuyuConfig, FuyuForDuplexActing
-from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE
+from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE, sanitize_motion_window
 from fuyu.modeling.semantic_head import SemanticActingHead
 from fuyu.train.train_motion_vae import select_device
 from fuyu.train.train_motion_vae_v2 import evaluate_factored_vae
@@ -491,7 +491,7 @@ def evaluate_v2_checkpoint(
             tgt_emo = batch["emotion"].to(device)
             tgt_act = batch["act_idx"].to(device)
 
-            z_mu, _ = vae.encode(mot, fac)
+            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
             sem_out = sem_head(h_seq)
             emo_maes.append(float(torch.abs(sem_out.emotion_weights - tgt_emo).mean().item()))
             act_correct += int((sem_out.act_logits.argmax(dim=-1) == tgt_act).sum().item())
@@ -612,7 +612,7 @@ def evaluate_v2_checkpoint(
             fac = batch["face_30hz"].to(device)
             h_seq = batch["haru_hidden"].to(device)
             cap_e = batch["caption_emb"].to(device)
-            z_mu, _ = vae.encode(mot, fac)
+            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)
             t0 = min(k_hist, max(0, z_mu.shape[1] - horizon))
             sem_out = sem_head(h_seq[:, : t0 + 1, :])
             z_gen = dit.sample_chunk(

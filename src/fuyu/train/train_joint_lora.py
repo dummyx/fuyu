@@ -37,7 +37,7 @@ from fuyu.modeling.action_chunk_dit import (
     MotionStreamProjector,
     MotionTextContrastiveHead,
 )
-from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE
+from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE, sanitize_motion_window
 from fuyu.modeling.semantic_head import SemanticActingHead, SemanticActingLoss
 from fuyu.train.train_motion_vae import select_device
 from fuyu.vrm.spec import VRM_SUBFRAMES_PER_TICK
@@ -414,7 +414,7 @@ def train_joint_lora(
         has_fac = batch["has_face_mask"]
 
         with torch.no_grad():
-            z_mu, _ = vae.encode(mot, fac)  # (B, T, 80)
+            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
 
         # Strictly causal shift: position t receives (tok[t-1], aud[t-1], uaud[t-1], z[t-1])
         b_sz, t_len, _ = aud.shape
@@ -486,7 +486,7 @@ def train_joint_lora(
         captions: list[str] = batch["caption_text"]
 
         with torch.no_grad():
-            z_mu, _ = vae.encode(mot, fac)  # (B, T, 80)
+            z_mu, _ = vae.encode(sanitize_motion_window(mot, vae.profile), fac)  # (B, T, D)
 
         b_sz = mot.shape[0]
         # Build per-item prompt tokens + T silent acting ticks (all padded to same prompt len)

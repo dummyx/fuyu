@@ -16,7 +16,11 @@ import torch
 from torch.utils.data import DataLoader
 
 from fuyu.data.dataset import MultiSourceActingDataset, split_source_files
-from fuyu.modeling.motion_vae_v2 import FactoredCausalVRMVAE, FactoredVAELoss
+from fuyu.modeling.motion_vae_v2 import (
+    FactoredCausalVRMVAE,
+    FactoredVAELoss,
+    sanitize_motion_window,
+)
 from fuyu.train.train_motion_vae import (
     ModelEMA,
     make_warmup_cosine_scheduler,
@@ -58,7 +62,9 @@ def evaluate_factored_vae(
     for b_idx, batch in enumerate(val_loader):
         if b_idx >= max_batches:
             break
-        motion = batch["motion_30hz"].to(device, non_blocking=True)
+        motion = sanitize_motion_window(
+            batch["motion_30hz"].to(device, non_blocking=True), profile
+        )
         face = batch["face_30hz"].to(device, non_blocking=True)
         has_face = batch["has_face_mask"].to(device, non_blocking=True)
 
@@ -127,13 +133,13 @@ def train_motion_vae_v2(
     weights: tuple[float, float, float] = (0.45, 0.35, 0.20),
     output_path: Path = Path("checkpoints/v2_stage0_factored_vae.pt"),
     profile_name: str = "full_body_52",
-    body_latent_dim: int = 64,
+    body_latent_dim: int = 96,
     face_latent_dim: int = 16,
-    body_hidden_dim: int = 640,
+    body_hidden_dim: int = 768,
     body_res_blocks: int = 4,
     face_hidden_dim: int = 192,
     face_res_blocks: int = 3,
-    epochs: int = 80,
+    epochs: int = 100,
     batch_size: int = 96,
     epoch_samples: int = 16000,
     window_ticks: int = 30,
@@ -198,6 +204,19 @@ def train_motion_vae_v2(
     }
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True, **loader_kwargs)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **loader_kwargs)
+    per_source_val_loaders: dict[str, DataLoader] = {}
+    for src_name, src_files, _ in val_sources:
+        sub_ds = MultiSourceActingDataset(
+            sources=[(src_name, src_files, 1.0)],
+            window_ticks=window_ticks,
+            profile_name=profile_name,
+            epoch_samples=min(256, len(src_files)),
+            deterministic=True,
+            lazy_cache_size=lazy_cache_size,
+        )
+        per_source_val_loaders[src_name] = DataLoader(
+            sub_ds, batch_size=batch_size, shuffle=False, num_workers=min(2, num_workers)
+        )
 
     vae = FactoredCausalVRMVAE(
         profile_name=profile_name,
@@ -249,7 +268,9 @@ def train_motion_vae_v2(
         n_steps = 0
 
         for batch in train_loader:
-            motion = batch["motion_30hz"].to(device, non_blocking=True)
+            motion = sanitize_motion_window(
+                batch["motion_30hz"].to(device, non_blocking=True), vae.profile
+            )
             face = batch["face_30hz"].to(device, non_blocking=True)
             has_face = batch["has_face_mask"].to(device, non_blocking=True)
 
@@ -279,16 +300,31 @@ def train_motion_vae_v2(
 
         val_metrics: dict[str, float] | None = None
         if epoch == 1 or epoch % eval_every == 0 or epoch == epochs:
-            # Evaluate EMA weights cleanly
+            # Evaluate EMA weights cleanly (overall + per-source)
             orig_sd = {k: v.detach().clone() for k, v in vae.state_dict().items()}
             ema.load_into(vae)
             val_metrics = evaluate_factored_vae(vae, val_loader, device=device)
-            score = val_metrics["mpjpe_mm"] + 1.5 * val_metrics["rot_deg"]
+            src_m: dict[str, dict[str, float]] = {
+                s_name: evaluate_factored_vae(vae, s_loader, device=device, max_batches=8)
+                for s_name, s_loader in per_source_val_loaders.items()
+            }
+            if src_m:
+                w_map = {"beat2": 0.50, "motionx": 0.30, "seamless": 0.20}
+                num_s, den_s = 0.0, 0.0
+                for s_name, sm in src_m.items():
+                    sw = w_map.get(s_name, 0.2)
+                    num_s += sw * (sm["mpjpe_mm"] + 1.5 * sm["rot_deg"])
+                    den_s += sw
+                score = num_s / max(den_s, 1e-6)
+            else:
+                score = val_metrics["mpjpe_mm"] + 1.5 * val_metrics["rot_deg"]
+            src_str = " ".join(
+                f"{sn}={sm['mpjpe_mm']:.1f}mm/{sm['body_rot_deg']:.1f}b/{sm['finger_rot_deg']:.1f}f"
+                for sn, sm in src_m.items()
+            )
             msg += (
-                f" | VAL mpjpe={val_metrics['mpjpe_mm']:.2f}mm rot={val_metrics['rot_deg']:.2f}deg "
-                f"(body={val_metrics['body_rot_deg']:.2f} fing={val_metrics['finger_rot_deg']:.2f}) "
-                f"bvel={val_metrics['boundary_vel_ratio']:.2f}x jerk={val_metrics['recon_jerk_mps3']:.1f} "
-                f"face_mae={val_metrics['face_mae']:.4f}"
+                f" | VAL [{src_str}] bvel={val_metrics['boundary_vel_ratio']:.2f}x "
+                f"jerk={val_metrics['recon_jerk_mps3']:.1f} face_mae={val_metrics['face_mae']:.4f}"
             )
             if score < best_score:
                 best_score = score
@@ -298,6 +334,7 @@ def train_motion_vae_v2(
                         "factored_vae": vae.state_dict(),
                         "config": vae.config_dict(),
                         "val_metrics": val_metrics,
+                        "per_source_val_metrics": src_m,
                         "epoch": epoch,
                     },
                     output_path,
@@ -333,11 +370,12 @@ def main() -> None:
     parser.add_argument("--seamless-dir", type=Path, default=Path("data/seamless_vrm"))
     parser.add_argument("--weights", nargs=3, type=float, default=[0.45, 0.35, 0.20])
     parser.add_argument("--out", type=Path, default=Path("checkpoints/v2_stage0_factored_vae.pt"))
-    parser.add_argument("--body-hidden-dim", type=int, default=640)
+    parser.add_argument("--body-latent-dim", type=int, default=96)
+    parser.add_argument("--body-hidden-dim", type=int, default=768)
     parser.add_argument("--body-res-blocks", type=int, default=4)
     parser.add_argument("--face-hidden-dim", type=int, default=192)
     parser.add_argument("--face-res-blocks", type=int, default=3)
-    parser.add_argument("--epochs", type=int, default=80)
+    parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=96)
     parser.add_argument("--epoch-samples", type=int, default=16000)
     parser.add_argument("--window-ticks", type=int, default=30)
@@ -356,6 +394,7 @@ def main() -> None:
         seamless_dir=args.seamless_dir,
         weights=(args.weights[0], args.weights[1], args.weights[2]),
         output_path=args.out,
+        body_latent_dim=args.body_latent_dim,
         body_hidden_dim=args.body_hidden_dim,
         body_res_blocks=args.body_res_blocks,
         face_hidden_dim=args.face_hidden_dim,
